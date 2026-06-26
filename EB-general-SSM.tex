@@ -1,0 +1,813 @@
+\documentclass{article}
+\usepackage{amsmath, amssymb, amsthm, mathtools}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage{geometry}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{longtable}
+\usepackage[dvipsnames]{xcolor}
+\geometry{a4paper, left=0.3in, right=0.3in, top=0.5in, bottom=0.5in}
+
+% Upright `i` for the imaginary unit (disambiguates from the input-event index `i`
+% and from the output-event index `j`).
+\newcommand{\ii}{\mathrm{i}}
+
+\title{Event-Driven General State Space Models}
+\date{}
+\begin{document}
+\maketitle
+
+\section{Introduction}
+
+Event-driven SSMs trade the dense-time-grid forward pass of standard SSMs~\cite{s4,s5} for a sparse representation: the input changes only at distinct event times, the state evolves in closed form between events, and the output is itself a stream of events, emitted whenever a readout crosses a threshold. This makes computation sparse in time and the model directly deployable on analog hardware.
+
+We consider the general class of event-driven state space models with matrix dynamics where components of the hidden state interact through a full matrix $\mathbf{A}(t) \in \mathbb{C}^{d_h \times d_h}$. The general continuous-time formulation is:
+\begin{align}
+\dot{\mathbf{h}}(t) &= \mathbf{A}(t) \mathbf{h}(t) + \mathbf{b}(t) \label{eq:matrix_ode} \\
+\mathbf{y}(t) &= \mathbf{C}(t) \mathbf{h}(t) + \mathbf{d}(t) \label{eq:output} \\
+\mathbf{A}(t) &= \mathbf{f}_A(\mathbf{x}(t); \boldsymbol{\alpha}) \label{eq:fa} \\
+\mathbf{b}(t) &= \mathbf{f}_b(\mathbf{x}(t); \boldsymbol{\beta}) \label{eq:fb} \\
+\mathbf{C}(t) &= \mathbf{f}_C(\mathbf{x}(t); \boldsymbol{\gamma}) \label{eq:fc} \\
+\mathbf{d}(t) &= \mathbf{f}_d(\mathbf{x}(t); \boldsymbol{\delta}) \label{eq:fd}
+\end{align}
+
+where $\mathbf{x}(t) \in \mathbb{C}^{d_x}$ is the input vector, $\mathbf{h}(t) \in \mathbb{C}^{d_h}$ is the hidden state vector, $\mathbf{y}(t) \in \mathbb{C}^{d_y}$ is the output vector, $\mathbf{A}(t) \in \mathbb{C}^{d_h \times d_h}$ is the time-varying dynamics matrix, $\mathbf{b}(t) \in \mathbb{C}^{d_h}$ is the time-varying forcing term, $\mathbf{C}(t) \in \mathbb{C}^{d_y \times d_h}$ is the time-varying output projection, $\mathbf{d}(t) \in \mathbb{C}^{d_y}$ is the time-varying skip-connection contribution to the output, and $\mathbf{f}_A$, $\mathbf{f}_b$, $\mathbf{f}_C$, $\mathbf{f}_d$ are parametrised functions with parameters $\boldsymbol{\alpha}$, $\boldsymbol{\beta}$, $\boldsymbol{\gamma}$, $\boldsymbol{\delta}$ respectively.
+
+\paragraph{Document organisation.}
+The rest of the document builds the model up in stages:
+\begin{itemize}
+\item Section~\ref{sec:event_model} defines what counts as an event, how the input is held constant between events, and how the state carries from one interval to the next.
+\item Sections~\ref{sec:state_dynamics}--\ref{sec:output_timing} solve a single model exactly between events and find the times at which each output crosses its threshold (an output event).
+\item Section~\ref{sec:realification} re-expresses the complex-valued model with real numbers, for analog hardware.
+\item Section~\ref{sec:quantized} extends the theory to multiple thresholds per output.
+\item Section~\ref{sec:implementation} gives the forward-pass algorithm and its computational complexity.
+\item Section~\ref{sec:silent_channels} covers the training losses and how to keep every output trainable.
+\item Section~\ref{sec:instantiations} connects to the literature, recovering Mamba-1/2/3 and minGRU as special cases.
+\item Section~\ref{sec:delays} adds learnable per-input time delays.
+\end{itemize}
+
+
+\section{Event-Driven Model} \label{sec:event_model}
+
+In our event-driven formulation, the input $\mathbf{x}(t) \in \mathbb{C}^{d_x}$ is a piecewise constant vector signal that changes at event times $\{t_i\}_{i \geq 0}$ where $t_i < t_{i+1}$ for all $i$. An event occurs whenever at least one component of $\mathbf{x}(t)$ changes value. The total number of input events for a sample is denoted $I$, with $i = 0, \ldots, I-1$ indexing the events; each event opens an interval $[t_i, t_{i+1})$. Events sharing a timestamp at any layer are zero-measure in continuous time and broken by component index (smaller first) when they occur. The first event is at $t_0 = 0$, with the pre-sample convention $\mathbf{x}(t) \equiv \mathbf{0}$ for $t < 0$; the last interval $[t_{I-1}, t_I)$ closes at $t_I$, which is either the sample-end boundary (finite samples) or $\infty$ (open-ended stream).
+
+For all $i$ and $t \in [t_i, t_{i+1})$ we define the constant per-interval values
+\begin{equation}
+\mathbf{x}(t) = \mathbf{x}_i, \quad \mathbf{A}(t) = \mathbf{A}_i = \mathbf{f}_A(\mathbf{x}_i; \boldsymbol{\alpha}), \quad \mathbf{b}(t) = \mathbf{b}_i = \mathbf{f}_b(\mathbf{x}_i; \boldsymbol{\beta}), \quad \mathbf{C}(t) = \mathbf{C}_i = \mathbf{f}_C(\mathbf{x}_i; \boldsymbol{\gamma}), \quad \mathbf{d}(t) = \mathbf{d}_i = \mathbf{f}_d(\mathbf{x}_i; \boldsymbol{\delta}),
+\end{equation}
+where $\mathbf{x}_i \in \mathbb{C}^{d_x}$ is the input value during interval $i$.
+
+\paragraph{Cross-event boundary map.}
+The model is fully specified by (i) the within-interval dynamics above and (ii) a boundary rule linking the state across event boundaries:
+\begin{equation} \label{eq:cross_event_continuity}
+\mathbf{h}_{i+1}^0 \;=\; \mathbf{f}_{h_0}\bigl(\mathbf{h}_i(t_{i+1}^-),\, \mathbf{x}_i,\, \mathbf{x}_{i+1};\, \boldsymbol{\zeta}\bigr),
+\end{equation}
+where $\mathbf{h}_i^0 \equiv \mathbf{h}_i(t_i)$ is the initial condition for interval $i$, and $\boldsymbol{\zeta}$ collects any parameters of the boundary map. The arguments are the pre-boundary state $\mathbf{h}_i(t_{i+1}^-)$, the departing input $\mathbf{x}_i$, and the arriving input $\mathbf{x}_{i+1}$ -- the event at $t_{i+1}$ is visible to the update it triggers, and the recurrence is seeded by convention with $\mathbf{h}_0^0 = \mathbf{f}_{h_0}(\mathbf{0}, \mathbf{0}, \mathbf{x}_0; \boldsymbol{\zeta})$. We distinguish four canonical types of $\mathbf{f}_{h_0}$:
+\begin{itemize}
+\item \textbf{Identity} -- $\mathbf{h}_{i+1}^0 = \mathbf{h}_i(t_{i+1}^-)$. The state is continuous at events; input affects state only through the per-interval forcing $\mathbf{b}_i$. Natural for held / sampled input (sensors).
+\item \textbf{Additive} -- $\mathbf{h}_{i+1}^0 = \mathbf{h}_i(t_{i+1}^-) + \boldsymbol{\Psi}^x_i\,\mathbf{x}_{i+1}$. The arriving event kicks the state at its own arrival time, with homogeneous evolution between events. The spiking / leaky-integrate-and-fire-without-reset (LIF-without-reset) convention.
+\item \textbf{Linear input-dependent} -- $\mathbf{h}_{i+1}^0 = \boldsymbol{\Psi}^h_i\,\mathbf{h}_i(t_{i+1}^-) + \boldsymbol{\Psi}^x_i\,\mathbf{x}_{i+1}$ with matrices $\boldsymbol{\Psi}^h_i, \boldsymbol{\Psi}^x_i$ depending on either adjacent input. Subsumes the previous two and captures input-dependent state rotations at event boundaries.
+\item \textbf{Nonlinear} -- a general update.
+\end{itemize}
+All four act only at input-event boundaries: $\mathbf{f}_{h_0}$ is deliberately independent of the output, for efficient parallelisation. This precludes a reset-on-fire update -- the LIF with reset.
+
+
+\section{State Space Dynamics and Universal Reduction} \label{sec:state_dynamics}
+
+For each interval $[t_i, t_{i+1})$ where $\mathbf{A}_i$, $\mathbf{b}_i$, and $\mathbf{C}_i$ are constant, the matrix ODE becomes:
+\begin{equation}
+\dot{\mathbf{h}}_i(t) = \mathbf{A}_i \mathbf{h}_i(t) + \mathbf{b}_i.
+\end{equation}
+This is a first-order linear matrix ODE with constant coefficients. Assuming $\mathbf{A}_i$ invertible, the closed-form solution is:
+\begin{equation}
+\boxed{\mathbf{h}_i(t) = -\mathbf{A}_i^{-1} \mathbf{b}_i + \exp(\mathbf{A}_i \cdot (t - t_i)) \left( \mathbf{h}_i^0 + \mathbf{A}_i^{-1} \mathbf{b}_i \right)} \label{eq:matrix_solution}
+\end{equation}
+The matrix exponential $\exp(\mathbf{A}_i \Delta t_i)$ is dense in general.
+
+\paragraph{Eigendecomposition.}
+For any diagonalizable $\mathbf{A}_i$, the eigendecomposition $\mathbf{A}_i = \mathbf{V}_i\,\boldsymbol{\Lambda}_i\,\mathbf{V}_i^{-1}$ simplifies this: in the eigenbasis $\mathbf{h}'_i = \mathbf{V}_i^{-1}\mathbf{h}_i$, the dynamics become
+\begin{equation}
+\dot{\mathbf{h}}'_i = \boldsymbol{\Lambda}_i\,\mathbf{h}'_i + \mathbf{b}'_i,
+\end{equation}
+with $\boldsymbol{\Lambda}_i = \mathrm{diag}(\lambda_{i,1}, \ldots, \lambda_{i,d_h}) \in \mathbb{C}^{d_h \times d_h}_{\mathrm{diag}}$, $\mathbf{b}'_i = \mathbf{V}_i^{-1}\mathbf{b}_i$, and the generally non-diagonal output projection $\mathbf{C}'_i = \mathbf{C}_i\,\mathbf{V}_i$ absorbing the channel mixing.
+
+\paragraph{Canonical complex-diagonal form.}
+We parametrise $\boldsymbol{\Lambda}_i$ directly as a diagonal matrix in a fixed coordinate basis ($\mathbf{V}_i \equiv \mathbf{I}$), with the state $\mathbf{h}_i$ in that same basis. Architectures whose $\mathbf{A}_i$ has eigendecomposition $\mathbf{A}_i = \mathbf{V}_i\,\boldsymbol{\Lambda}_i\,\mathbf{V}_i^{-1}$ map onto this form via:
+\begin{itemize}
+\item \textbf{Input-independent eigenbasis} ($\mathbf{V}_i = \mathbf{V}$ fixed): a one-time change of variables $\mathbf{h} \to \mathbf{V}^{-1}\mathbf{h}$ absorbs $\mathbf{V}$ into the standard basis -- without loss of generality.
+\item \textbf{Input-dependent eigenbasis} ($\mathbf{V}_i$ varying per event): $\mathbf{A}_i$ is diagonal in a different basis each interval. Re-expressing the state in the next interval's eigenbasis is a change of coordinates $\mathbf{V}_{i+1}^{-1}\mathbf{V}_i$, which is exactly the state-side matrix $\boldsymbol{\Psi}^h_i$ of a linear input-dependent boundary update $\mathbf{f}_{h_0}$ (Eq.~\eqref{eq:cross_event_continuity}); the diagonal $\boldsymbol{\Lambda}_i$ in the standard basis is unchanged. If the underlying state also jumps by $\boldsymbol{\Psi}^{h,\mathrm{orig}}_i$ in the original (un-diagonalized) basis, then $\boldsymbol{\Psi}^h_i = \mathbf{V}_{i+1}^{-1}\boldsymbol{\Psi}^{h,\mathrm{orig}}_i\mathbf{V}_i$.
+\end{itemize}
+
+\paragraph{Notation.}
+With $\mathbf{V}_i \equiv \mathbf{I}$, the primed (eigenbasis) and unprimed (standard-basis) variables coincide, and we drop primes throughout the rest of this document: $\mathbf{h}_i, \mathbf{b}_i, \mathbf{C}_i$ refer to standard-basis quantities directly, and $\lambda_{i,m}$ to the $m$-th eigenvalue in interval $i$. The skip vector $\mathbf{d}_i$ does not enter the state ODE and is carried through unchanged (see Section~\ref{sec:output_timing}).
+
+\paragraph{Per-mode scalar solution.}
+Specialising Eq.~\eqref{eq:matrix_solution} to the diagonal $\boldsymbol{\Lambda}_i$, the matrix exponential is element-wise and the state decouples into $d_h$ independent scalar solutions
+\begin{equation}
+h_{i,m}(t) = \left( h_{i,m}^0 + \frac{b_{i,m}}{\lambda_{i,m}} \right) e^{\lambda_{i,m} (t - t_i)} - \frac{b_{i,m}}{\lambda_{i,m}}, \label{eq:component_solution}
+\end{equation}
+indexed by mode $m \in \{1, \ldots, d_h\}$.
+
+\paragraph{On invertibility and diagonalizability.}
+Non-invertible / non-diagonalizable $\mathbf{A}_i$ form a Lebesgue measure-zero set in $\mathbb{C}^{d_h \times d_h}$. Parametrising $\boldsymbol{\Lambda}_i$ directly removes the diagonalizability assumption; invertibility ($\lambda_{i,m} \neq 0$, used in Eqs.~\eqref{eq:matrix_solution}--\eqref{eq:component_solution}) holds generically for the same reason.
+
+
+\section{Output Timing} \label{sec:output_timing}
+
+We analyse the threshold-crossing problem: for each output component $c \in \{1, \ldots, d_y\}$, we seek times $T \in [t_i, t_{i+1})$ at which the real readout crosses its threshold,
+\begin{equation}
+\mathrm{Re}[y_c(T)] = \theta_c, \label{eq:threshold_crossing}
+\end{equation}
+with $\theta_c, d_{i,c}$ real throughout this section.
+
+\paragraph{Skip-connection shift.}
+The output $\mathbf{y}_i(t) = \mathbf{C}_i \mathbf{h}_i(t) + \mathbf{d}_i$ contains a constant per-interval skip term $\mathbf{d}_i$ that does not depend on $t$. The threshold condition $\mathrm{Re}[y_c(T)] = \theta_c$ therefore reduces to a constraint on the state-driven part alone:
+\begin{equation}
+\mathrm{Re}\left[\sum_{m=1}^{d_h} C_{i,c,m}\, h_{i,m}(T)\right] \;=\; \theta_c - d_{i,c} \;=:\; \tilde{\theta}_{i,c}, \label{eq:shifted_threshold}
+\end{equation}
+where $\tilde{\theta}_{i,c}$ is the per-interval shifted threshold absorbing the skip contribution. All sub-cases below state $\tilde{\theta}_{i,c}$ in place of $\theta_c$. Equivalently, on a per-interval basis the skip $d_{i,c}$ and the threshold $\theta_c$ are interchangeable as trainable parameters -- only their difference $\tilde{\theta}_{i,c}$ enters the crossing condition.
+
+\paragraph{Per-cell crossing count.}
+Within each \emph{cell} $(i, c)$ (output component $c$ on interval $i$) the output crosses its threshold at times $T_{i,c,1} < T_{i,c,2} < \cdots < T_{i,c,K_{i,c}}$, from two sources:
+\begin{itemize}
+\item \textbf{Within-interval crossings} ($K^\mathrm{within}_{i,c}$): interior solutions $T \in [t_i, t_{i+1})$ of the threshold condition Eq.~\eqref{eq:shifted_threshold}.
+\item \textbf{Boundary crossing} ($K^\mathrm{jump}_{i,c} \in \{0,1\}$): the output $y_c(t)$ can jump at an event boundary $t_{i+1}$ when $\mathbf{C}_i, \mathbf{d}_i$ are input-dependent or $\mathbf{f}_{h_0}$ is non-identity (Eq.~\eqref{eq:cross_event_continuity}). Such a crossing lies outside the half-open interior $[t_i, t_{i+1})$; for each event boundary $t_{i+1}$ (with $i \le I-2$), component $c$, and threshold $\theta_c$ we emit a single boundary event at $T = t_{i+1}$ (assigned to cell $(i, c)$) when the one-sided limits straddle the threshold:
+\begin{equation}
+  K^\mathrm{jump}_{i,c} = \begin{cases} 1 & \text{if } \mathrm{sign}\bigl(\mathrm{Re}[y_{i,c}(t_{i+1}^-)] - \theta_c\bigr) \neq \mathrm{sign}\bigl(\mathrm{Re}[y_{i+1,c}(t_{i+1}^+)] - \theta_c\bigr),\\ 0 & \text{otherwise.} \end{cases} \label{eq:boundary_event_test}
+\end{equation}
+\end{itemize}
+The per-cell total is $K_{i,c} = K^\mathrm{within}_{i,c} + K^\mathrm{jump}_{i,c}$. For static allocation (Section~\ref{sec:batch_parallel}) each cell is capped by a per-architecture upper bound $K_{i,c} \leq K_\mathrm{bound}$, fixed before any forward pass:
+\begin{equation}
+K_\mathrm{bound} \;=\; K^\mathrm{within}_\mathrm{bound} + K^\mathrm{jump}_\mathrm{bound}, \label{eq:kmax_sizing}
+\end{equation}
+where the within-interval bound $K^\mathrm{within}_\mathrm{bound}$ is case-dependent (Sections~\ref{sec:diagonal_A}--\ref{sec:diag_diag}) and the boundary bound $K^\mathrm{jump}_\mathrm{bound} \in \{0,1\}$ is $1$ iff a boundary jump is possible.
+
+\subsection{Diagonal $\boldsymbol{\Lambda}$, Non-Diagonal $\mathbf{C}$ (general case)} \label{sec:diagonal_A}
+
+In the general case a cell may have multiple interior crossings. Substituting Eq.~\eqref{eq:component_solution} into the state-only sum $\sum_m C_{i,c,m}\,h_{i,m}(t)$ gives the threshold-crossing equation for the $k$-th crossing time $T_{i,c,k}$:
+\begin{equation}
+\boxed{\mathrm{Re}\left[\sum_{m=1}^{d_h} C_{i,c,m} \left( \left( h_{i,m}^0 + \frac{b_{i,m}}{\lambda_{i,m}} \right) e^{\lambda_{i,m} (T_{i,c,k} - t_i)} - \frac{b_{i,m}}{\lambda_{i,m}} \right) \right] = \tilde{\theta}_{i,c}.} \label{eq:transcendental_diag_A}
+\end{equation}
+This is a transcendental equation -- a weighted sum of exponentials with different rates $\lambda_{i,m}$; no closed-form expression for $T_{i,c,k}$ exists in general, and the crossings are found numerically (Section~\ref{sec:crossing_detection}). The within-interval bound $K^\mathrm{within}_\mathrm{bound}$ depends on whether the spectrum is real or complex.
+
+\subsubsection{Real $\boldsymbol{\Lambda}$} \label{sec:diagonal_A_real}
+The crossing function is a weighted sum of $d_h$ monotone exponentials, with at most $d_h$ real zeros, so $K^\mathrm{within}_\mathrm{bound} = d_h$ (Appendix~\ref{app:zerocount}).
+
+\subsubsection{Complex $\boldsymbol{\Lambda}$} \label{sec:diagonal_A_complex}
+$K^\mathrm{within}_\mathrm{bound} = 2 d_h + \lceil\omega_{i,\max}\Delta t_i/\pi\rceil$, with $\omega_{i,\max} = \max_m|\mathrm{Im}[\lambda_{i,m}]|$ (the leading term halves to $d_h$ for a conjugate-symmetric spectrum, more details in Section~\ref{sec:realification}; derivation in Appendix~\ref{app:zerocount}).
+
+
+\subsection{Scalar $\boldsymbol{\Lambda}$} \label{sec:scalar_A}
+
+When $\boldsymbol{\Lambda}_i = \lambda_i \mathbf{I}$ (scalar, possibly input-dependent), all modes share the rate $\lambda_i$; the common exponential factors out and the crossing condition (Eq.~\eqref{eq:shifted_threshold}) becomes
+\begin{equation}
+\mathrm{Re}\!\left[ e^{\lambda_i (T_{i,c} - t_i)} \sum_m C_{i,c,m} \!\left( h_{i,m}^0 + \lambda_i^{-1}b_{i,m} \right) - \lambda_i^{-1} \sum_m C_{i,c,m}\, b_{i,m} \right] = \tilde{\theta}_{i,c}.
+\end{equation}
+
+\subsubsection{Real $\lambda_i$} \label{sec:scalar_A_real}
+
+$y_{i,c}(t)$ is monotonic in $t$, so the crossing equation is solved in closed form:
+\begin{equation}
+\boxed{T_{i,c} = t_i + \frac{1}{\lambda_i} \ln\!\left( \frac{\tilde{\theta}_{i,c} + \lambda_i^{-1}\mathrm{Re}\left[\sum_m C_{i,c,m}\,b_{i,m}\right]}{\mathrm{Re}\left[\sum_m C_{i,c,m}\!\left(h_{i,m}^0 + \lambda_i^{-1} b_{i,m}\right)\right]} \right).} \label{eq:closed_form_scalar_A}
+\end{equation}
+A valid crossing exists in $[t_i, t_{i+1})$ when (i) the denominator is nonzero, (ii) the logarithm argument is positive, and (iii) the result lies in $[t_i, t_{i+1})$.
+
+\paragraph{Crossing bound.}
+$y_{i,c}(t)$ is monotonic in $t$, so $K^\mathrm{within}_\mathrm{bound} = 1$.
+
+\paragraph{Zero rate ($\lambda_i = 0$).}
+A pure integrator ($\lambda_i = 0$) makes the closed form Eq.~\eqref{eq:closed_form_scalar_A} singular. The $\lambda_i \to 0$ limit of Eq.~\eqref{eq:component_solution} is the ramp $h_{i,m}(t) = h_{i,m}^0 + b_{i,m}(t - t_i)$, so the readout is affine in $t$ and the crossing condition Eq.~\eqref{eq:shifted_threshold} is linear, with the single closed-form solution
+\begin{equation}
+\boxed{T_{i,c} = t_i + \frac{\tilde{\theta}_{i,c} - \mathrm{Re}\left[\sum_m C_{i,c,m}\,h_{i,m}^0\right]}{\mathrm{Re}\left[\sum_m C_{i,c,m}\,b_{i,m}\right]},} \label{eq:closed_form_integrator}
+\end{equation}
+valid in $[t_i, t_{i+1})$ when the denominator (the constant readout slope) is nonzero and the result lies in the interval; otherwise the cell is silent. Hence $K^\mathrm{within}_\mathrm{bound} = 1$. This is the non-leaky integrate-and-fire / ramp-to-threshold readout.
+
+\subsubsection{Complex $\lambda_i$} \label{sec:scalar_A_complex}
+
+With $\lambda_i = \sigma_i + \ii\,\omega_i$, the shared rate makes the real readout $\mathrm{Re}[y_{i,c}]$ a single damped sinusoid of frequency $\omega_i$ (independent of $\mathbf{C}_i$); there is no real-valued closed form, and the crossings are found by the single-sinusoid method (Appendix~\ref{app:rf_sinusoid}).
+
+\paragraph{Crossing bound.}
+The damped sinusoid is monotone between consecutive stationary points, spaced $\pi/|\omega_i|$ apart (Appendix~\ref{app:rf_sinusoid}), with one crossing per segment, so $K^\mathrm{within}_\mathrm{bound} = \lceil |\omega_i|\,\Delta t_i / \pi\rceil + 1$.
+
+
+\subsection{Diagonal $\mathbf{C}$ in the Eigenbasis} \label{sec:diag_diag}
+
+This sub-case requires $d_y = d_h$ -- each output component reads exactly one eigenmode (i.e., $\mathbf{C}_i$ is a permutation in the eigenbasis, or in the simplest case $\mathbf{C}_i = \mathbf{I}$). Identifying the output and mode indices ($c = m$), the crossing condition (Eq.~\eqref{eq:shifted_threshold}) reduces to the single term
+\begin{equation}
+\mathrm{Re}\!\left[ C_{i,c,c} \left(\!\left( h_{i,c}^0 + \frac{b_{i,c}}{\lambda_{i,c}} \right) e^{\lambda_{i,c} (T_{i,c} - t_i)} - \frac{b_{i,c}}{\lambda_{i,c}}\right)\right] = \tilde{\theta}_{i,c}.
+\end{equation}
+
+\paragraph{Per-mode pre-mixing quantization.}
+The Identity-$\mathbf{C}$ case can be invoked deliberately in the general case (Section~\ref{sec:diagonal_A}) by treating each mode $h_{i,m}(t)$ as its own output ($\mathbf{C}_i \equiv \mathbf{I}$). The downstream layer then sees all $d_h$ modes as independent event streams (input dim $d_h$), each detected by the single-mode methods of this subsection, rather than the $d_y$ outputs of a non-identity $\mathbf{C}_i$; the trade-off is an extra factor of $d_h/d_y$ in the next layer's input projection.
+
+\subsubsection{Real $\lambda_{i,c}$} \label{sec:diag_diag_real}
+
+$y_{i,c}(t)$ is monotonic in $t$, so the crossing equation has the closed-form solution
+\begin{equation}
+\boxed{T_{i,c} = t_i + \frac{1}{\lambda_{i,c}} \ln\!\left( \frac{\tilde{\theta}_{i,c} + \lambda_{i,c}^{-1}\mathrm{Re}\!\left[C_{i,c,c}\,b_{i,c}\right]}{\mathrm{Re}\!\left[C_{i,c,c}\!\left(h_{i,c}^0 + b_{i,c}/\lambda_{i,c}\right)\right]} \right).} \label{eq:closed_form_diag_diag}
+\end{equation}
+A valid crossing requires the same three conditions as Section~\ref{sec:scalar_A_real}.
+
+\paragraph{Crossing bound.}
+$y_{i,c}(t)$ is monotonic, so $K^\mathrm{within}_\mathrm{bound} = 1$.
+
+\subsubsection{Complex $\lambda_{i,c}$} \label{sec:diag_diag_complex}
+
+$y_{i,c}(t)$ is a damped sinusoid (real part of $C_{i,c,c}\,h_{i,c}(t) + d_{i,c}$); there is no real-valued closed form for the crossings, and they are found by the single-sinusoid method (Appendix~\ref{app:rf_sinusoid}), as for scalar complex $\boldsymbol{\Lambda}$ (Section~\ref{sec:scalar_A_complex}).
+
+\paragraph{Crossing bound.}
+As in Section~\ref{sec:scalar_A_complex}, with $\omega_{i,c} = \mathrm{Im}[\lambda_{i,c}]$: $K^\mathrm{within}_\mathrm{bound} = \lceil |\omega_{i,c}|\,\Delta t_i / \pi\rceil + 1$.
+
+
+\section{Realification and Analog Deployment} \label{sec:realification}
+
+The canonical complex diagonal form is convenient for GPU training, but analog hardware operates on real-valued signals. The conversion uses the ring embedding $\mathbb{C} \hookrightarrow \mathbb{R}^{2 \times 2}$,
+\begin{equation}
+a + \ii\,b \;\longmapsto\; \begin{pmatrix} a & -b \\ b & a \end{pmatrix}, \label{eq:c_to_R2}
+\end{equation}
+extended entry-wise.
+
+This embedding preserves sums, products, and exponentials, hence preserves linear-system dynamics exactly. Throughout, a trailing star denotes the realified counterpart (e.g.\ $\mathbf{h}^\star$), and the per-interval subscript $i$ is suppressed for brevity.
+
+\subsection{Realification of the system} \label{sec:realification_blockdiag}
+
+Applying Eq.~\eqref{eq:c_to_R2} entry-wise gives the realified system through two mechanics. Matrices expand to twice their dimensions in each direction, with each complex entry becoming its $2{\times}2$ block; vectors double in length, with each entry splitting into consecutive real and imaginary parts. The state $\mathbf{h}^\star \in \mathbb{R}^{2 d_h}$ and the realified output $\mathbf{y}^\star \in \mathbb{R}^{2 d_y}$ use this interleaved layout.
+
+\paragraph{Realification of $\boldsymbol{\Lambda}$.}
+With $\lambda_m = \sigma_m + \ii\,\omega_m$, applying the matrix rule to the diagonal $\boldsymbol{\Lambda}$ places a $2\!\times\!2$ rotation-scaling block per mode along the diagonal, giving
+\begin{equation} \label{eq:complex_real}
+\boldsymbol{\Lambda}^\star = \mathrm{block\text{-}diag}\!\left(\begin{pmatrix} \sigma_1 & -\omega_1 \\ \omega_1 & \sigma_1 \end{pmatrix}, \ldots, \begin{pmatrix} \sigma_{d_h} & -\omega_{d_h} \\ \omega_{d_h} & \sigma_{d_h} \end{pmatrix}\right) \in \mathbb{R}^{2 d_h \times 2 d_h}.
+\end{equation}
+Each block acts on the two interleaved real entries of its mode.
+
+\paragraph{Realification of $\mathbf{b}$.}
+Applying the vector rule to $\mathbf{b}$ gives $\mathbf{b}^\star \in \mathbb{R}^{2 d_h}$:
+\begin{equation} \label{eq:bbar}
+(\mathbf{b}^\star)_{2m-1} = \mathrm{Re}[b_m], \qquad (\mathbf{b}^\star)_{2m} = \mathrm{Im}[b_m],
+\end{equation}
+
+\paragraph{Realification of $\mathbf{C}$.}
+Applying the matrix rule to $\mathbf{C} \in \mathbb{C}^{d_y \times d_h}$, each complex coefficient $C_{c,m}$ expands into a $2\!\times\!2$ block at rows $2c-1, 2c$ and columns $2m-1, 2m$, giving $\mathbf{C}^\star \in \mathbb{R}^{2 d_y \times 2 d_h}$ with
+\begin{equation} \label{eq:Cbar_full}
+\begin{aligned}
+(\mathbf{C}^\star)_{2c-1,\,2m-1} &= \mathrm{Re}[C_{c,m}], & (\mathbf{C}^\star)_{2c-1,\,2m} &= -\mathrm{Im}[C_{c,m}], \\
+(\mathbf{C}^\star)_{2c,\,2m-1} &= \mathrm{Im}[C_{c,m}], & (\mathbf{C}^\star)_{2c,\,2m} &= \mathrm{Re}[C_{c,m}],
+\end{aligned}
+\end{equation}
+so $(\mathbf{C}^\star\mathbf{h}^\star)_{2c-1} = \mathrm{Re}[(\mathbf{C}\mathbf{h})_c]$ and $(\mathbf{C}^\star\mathbf{h}^\star)_{2c} = \mathrm{Im}[(\mathbf{C}\mathbf{h})_c]$.
+
+\paragraph{Realification of $\mathbf{d}$.}
+Applying the vector rule to $\mathbf{d}$, indexed by output $c$, gives $\mathbf{d}^\star \in \mathbb{R}^{2 d_y}$:
+\begin{equation} \label{eq:dbar}
+(\mathbf{d}^\star)_{2c-1} = \mathrm{Re}[d_c], \qquad (\mathbf{d}^\star)_{2c} = \mathrm{Im}[d_c],
+\end{equation}
+
+\paragraph{Realified system.}
+Together, the four realifications give the realified canonical system
+\begin{equation} \label{eq:realified_system}
+\dot{\mathbf{h}^\star} = \boldsymbol{\Lambda}^\star\mathbf{h}^\star + \mathbf{b}^\star, \qquad \mathbf{y}^\star = \mathbf{C}^\star\mathbf{h}^\star + \mathbf{d}^\star,
+\end{equation}
+dynamically equivalent to its complex original.
+
+\subsection{Readout choice} \label{sec:realification_readout}
+
+The realified output (Eq.~\eqref{eq:realified_system}) lives in $\mathbb{R}^{2 d_y}$ -- twice the natural output dimension -- with $(\mathbf{y}^\star)_{2c-1} = \mathrm{Re}[y_c]$ and $(\mathbf{y}^\star)_{2c} = \mathrm{Im}[y_c]$. Componentwise,
+\begin{equation}
+\begin{aligned}
+\mathrm{Re}[\mathbf{y}] &= \mathrm{Re}[\mathbf{C}]\,\mathrm{Re}[\mathbf{h}] - \mathrm{Im}[\mathbf{C}]\,\mathrm{Im}[\mathbf{h}] + \mathrm{Re}[\mathbf{d}], \\
+\mathrm{Im}[\mathbf{y}] &= \mathrm{Re}[\mathbf{C}]\,\mathrm{Im}[\mathbf{h}] + \mathrm{Im}[\mathbf{C}]\,\mathrm{Re}[\mathbf{h}] + \mathrm{Im}[\mathbf{d}].
+\end{aligned}
+\end{equation}
+Computing either $\mathrm{Re}[\mathbf{y}]$ or $\mathrm{Im}[\mathbf{y}]$ requires both $\mathrm{Re}[\mathbf{h}]$ and $\mathrm{Im}[\mathbf{h}]$, so the realified state $\mathbf{h}^\star$ carries both regardless of readout choice. Two readout choices map $\mathbf{y}^\star$ to the final real output:
+
+\paragraph{Full readout.}
+The Full readout retains both real and imaginary parts of every output component: $\mathbf{y}^\star = \mathbf{C}^\star\mathbf{h}^\star + \mathbf{d}^\star \in \mathbb{R}^{2 d_y}$, with $\mathbf{C}^\star, \mathbf{d}^\star$ from Eq.~\eqref{eq:Cbar_full}, \eqref{eq:dbar}. Lossless unconditionally.
+
+\paragraph{Real-part readout (default).}
+Keep only the $d_y$ odd-indexed (Re) entries of $\mathbf{y}^\star$: $y^{\star,\text{Re}}_c = (\mathbf{y}^\star)_{2c-1} = \mathrm{Re}[y_c]$. Equivalently, take the odd rows of $\mathbf{C}^\star$ and the odd entries of $\mathbf{d}^\star$, giving $\mathbf{C}^{\star,\text{Re}} \in \mathbb{R}^{d_y \times 2 d_h}$ and $\mathbf{d}^{\star,\text{Re}} \in \mathbb{R}^{d_y}$ with
+\begin{equation} \label{eq:Cbar_real_part}
+(\mathbf{C}^{\star,\text{Re}})_{c,\,2m-1} = \mathrm{Re}[C_{c,m}], \quad (\mathbf{C}^{\star,\text{Re}})_{c,\,2m} = -\mathrm{Im}[C_{c,m}], \quad d^{\star,\text{Re}}_c = \mathrm{Re}[d_c].
+\end{equation}
+This readout is generally lossy -- $\mathrm{Im}[\mathbf{C}\mathbf{h} + \mathbf{d}]$ is discarded -- but the loss is avoided under the conjugate-symmetric parametrisation defined next.
+
+\paragraph{Conjugate-symmetric parametrisation.}
+The Real-part readout is lossless ($\mathrm{Im}[\mathbf{C}\mathbf{h} + \mathbf{d}] \equiv 0$) precisely when the system is the real modal realisation of a real state-space matrix $\mathbf{A} \in \mathbb{R}^{d_h \times d_h}$: the complex-diagonal data are its eigendecomposition, and the state inherits the same conjugate symmetry. This requires the \emph{conjugate-symmetric parametrisation} together with a conjugate-paired state:
+\begin{itemize}
+\item the spectrum closed under conjugation: complex modes paired, $\lambda_{2k} = \overline{\lambda_{2k-1}}$, and real modes self-conjugate;
+\item $\mathbf{b}$ paired, $b_{2k} = \overline{b_{2k-1}}$, so the input forcing respects the pairing;
+\item $\mathbf{C}$ columns paired, $\mathbf{C}_{:,\,2k} = \overline{\mathbf{C}_{:,\,2k-1}}$, so the output projection respects it;
+\item $\mathbf{d}$ real, $\mathrm{Im}[\mathbf{d}] = 0$, leaving no constant imaginary offset;
+\item the state conjugate-paired, $h_{2k} = \overline{h_{2k-1}}$; the paired spectrum and forcing preserve this under the dynamics, but it must also be established initially and across events, which needs
+  \begin{itemize}
+  \item a conjugate-paired initial state $\mathbf{h}_0^0$ ($= \mathbf{0}$ for the identity map, $= \boldsymbol{\Psi}^x_0\mathbf{x}_0$ otherwise);
+  \item a pairing-preserving boundary map $\mathbf{f}_{h_0}$: the identity always, an additive or linear input-dependent map only if $\boldsymbol{\Psi}$ is also conjugate-symmetric.
+  \end{itemize}
+\end{itemize}
+Each complex-conjugate pair is then a single real $2\times2$ block on a real pair of states, and each real eigenvalue (with real $b_m$ and column $\mathbf{C}_{:,m}$) a $1\times1$ real block. Realness and $\boldsymbol{\Lambda}^\star$ block-diagonality alone do not single out this class, since they hold for \emph{any} realified system; closure under conjugation does. Unconstrained complex-diagonal training meets none of this automatically, so the conditions must be enforced explicitly.
+
+\subsection{Analog Mapping and Workflow} \label{sec:realification_analog}
+
+The realified system maps directly to analog hardware. Each $2\!\times\!2$ block $\bigl(\begin{smallmatrix}\sigma & -\omega\\ \omega & \sigma\end{smallmatrix}\bigr)$ in $\boldsymbol{\Lambda}^\star$ maps to a pair of cross-coupled RC integrators with damping $\sigma$ and natural frequency $\omega$ -- a standard analog primitive. The block-diagonal layout requires no inter-block routing; the analog deployment uses $2 d_h$ memory elements.
+
+\paragraph{Workflow.}
+Train in the canonical complex diagonal form, or equivalently in the realified all-real $2\times2$-block-diagonal form. The conjugate-symmetric parametrisation ties parameters across conjugate pairs, halving the parameter count and making the Real-part readout lossless; without it, the Full readout still works. For analog deployment, convert the complex parameters to realified form by Eq.~\eqref{eq:complex_real}, \eqref{eq:bbar}, \eqref{eq:Cbar_full}, \eqref{eq:dbar}, or deploy realified parameters as-is: every mode becomes its own $2\times2$ block, for $2 d_h$ memory elements. A conjugate-symmetric system is moreover a real $\mathbf{A}$, whose real modal realisation halves this to $d_h$ by collapsing each conjugate pair to one $2\times2$ block (and each real eigenvalue to a $1\times1$ block).
+
+
+\section{Multi-Threshold Readout} \label{sec:quantized}
+
+The framework extends naturally to multiple thresholds per component for multi-threshold readout. For each output component $c$, define an ordered set of $R_c$ thresholds
+\begin{equation} \label{eq:threshold_set}
+\Theta_c = \{\theta_{c,1} < \theta_{c,2} < \cdots < \theta_{c,R_c}\},
+\end{equation}
+partitioning $\mathbb{R}$ into $R_c + 1$ levels, level $r$ carrying an assigned value $v_{c,r}$ ($r = 0, \ldots, R_c$). The next-layer signal
+\begin{equation} \label{eq:quantized_output}
+x_{i,c}^{l+1}(t) = \mathcal{Q}(\mathrm{Re}[y_{i,c}(t)], \Theta_c) = v_{c,r}
+\end{equation}
+is the quantiser returning the value $v_{c,r}$ of the level $r$ containing $\mathrm{Re}[y_{i,c}(t)]$, stepping by a graded event at each crossing. The thresholds $\Theta_c$ are arbitrary, not necessarily equispaced. The crossing times solve $\mathrm{Re}[y_{i,c}(t)] = \theta_{c,r}$ for each threshold $r$ by the same methods as the single-threshold case, with $K_\mathrm{bound}$ as the per-cell-per-threshold bound; the total output event count per sample is $J \leq I \cdot K_\mathrm{bound} \cdot \sum_c R_c$. The skip $d_{i,c}$ shifts the entire set $\Theta_c$ uniformly; relative spacings within $\Theta_c$ are an independent degree of freedom beyond what trainable $\mathbf{d}$ provides.
+
+\paragraph{Boundary coalescing.}
+If $\mathrm{Re}[y_{i,c}(t)]$ jumps across multiple thresholds at an event boundary $t_{i+1}$ (a discontinuous jump in $\mathbf{C}_i$, $\mathbf{d}_i$, or $\mathbf{h}$), the framework emits a single coalesced event at $T = t_{i+1}$ on cell $(i,c)$, carrying the value $v_{c,r}$ of the level reached, rather than separate events with identical timestamps.
+
+\paragraph{Threshold count vs.\ output components.}
+Two ways to increase a layer's output expressivity:
+\begin{itemize}
+  \item An extra output component $c' \neq c$ introduces an independent $y_{i,c'}(t)$. The next layer's input dimension grows by one.
+  \item An extra threshold on an existing component $c$ reuses the same $y_{i,c}(t)$ at a different threshold. The next layer's input dimension is unchanged, at the cost of extra events on that channel.
+\end{itemize}
+
+
+\section{Implementation and Complexity} \label{sec:implementation}
+
+Per layer, the forward pass decomposes into three sequential stages, each internally parallelizable:
+\begin{enumerate}
+\item \textbf{Event sorting} (Section~\ref{sec:event_sorting}): chronologically sort the layer's incoming events into a monotonic input stream.
+\item \textbf{State propagation} (Section~\ref{sec:parallel_scan}): compute initial conditions $\{\mathbf{h}_i^0\}$ for all intervals.
+\item \textbf{Threshold crossing detection} (Section~\ref{sec:crossing_detection}): determine the number and timing of all crossings $\{T_{i,c,k}\}$.
+\end{enumerate}
+Section~\ref{sec:batch_parallel} treats batching across samples, orthogonal to the three stages above.
+
+\subsection{Event Sorting} \label{sec:event_sorting}
+
+Stage 1 sorts incoming events. Layers emit unsorted, and the next layer sorts on receipt. Layer 1 receives sensor input rather than upstream layer output. A bitonic sort gives $O(J \log^2 J)$ work and $O(\log^2 J)$ parallel depth, with $J$ the incoming event count.
+
+
+\subsection{State Propagation} \label{sec:parallel_scan}
+
+Stage 2 propagates the state across intervals. The initial condition for interval $i+1$ is obtained by evaluating the state solution~\eqref{eq:matrix_solution} within interval $i$ at $t = t_{i+1}^-$ and applying the cross-event boundary map~\eqref{eq:cross_event_continuity}, with $\boldsymbol{\Lambda}_i$ replacing $\mathbf{A}_i$ in the canonical form:
+\begin{equation}
+\boxed{\mathbf{h}_{i+1}^0 = \mathbf{f}_{h_0}\!\left(\exp(\boldsymbol{\Lambda}_i \Delta t_i)\,(\mathbf{h}_i^0 + \boldsymbol{\Lambda}_i^{-1} \mathbf{b}_i) - \boldsymbol{\Lambda}_i^{-1} \mathbf{b}_i,\; \mathbf{x}_i, \mathbf{x}_{i+1};\, \boldsymbol{\zeta}\right)} \label{eq:state_propagation}
+\end{equation}
+where $\Delta t_i = t_{i+1} - t_i$. The cost decomposes along two orthogonal axes: the matrix exponential $\exp(\boldsymbol{\Lambda}_i \Delta t_i)$, and the cross-event boundary map $\mathbf{f}_{h_0}$.
+
+\paragraph{Evaluation of the matrix exponential.}
+$\boldsymbol{\Lambda}_i$ is parametrised directly as a complex diagonal matrix at runtime (Section~\ref{sec:state_dynamics}), making the matrix exponential element-wise for diagonal $\boldsymbol{\Lambda}_i$. Architectures that parametrise a dense $\mathbf{A}_i$ directly require additional handling. Three cases:
+\begin{itemize}
+  \item \textbf{Scalar} $\boldsymbol{\Lambda}_i = \lambda_i \mathbf{I}$: a single $\exp(\lambda_i \Delta t_i)$, $O(1)$ per interval.
+  \item \textbf{Diagonal} $\boldsymbol{\Lambda}$: element-wise $\exp(\lambda_{i,m} \Delta t_i)$, $O(d_h)$ per interval.
+  \item \textbf{Non-diagonal} $\mathbf{A}$: when an architecture parametrises a dense $\mathbf{A}_i$ directly, two options:
+    \begin{itemize}
+      \item Work in the original basis: compute $\exp(\mathbf{A}_i \Delta t_i)$ per interval via scaling-and-squaring (Pad\'e), giving $O(d_h^3)$ per interval.
+      \item Eigendecompose $\mathbf{A} = \mathbf{V}\boldsymbol{\Lambda}\mathbf{V}^{-1}$ once at $O(d_h^3)$ (eigendecomposition and inversion of $\mathbf{V}$), then keep the state in the eigenbasis: $O(d_h^2)$ basis conversion plus $O(d_h)$ per interval.
+    \end{itemize}
+    Pad\'e is preferred under near-repeated eigenvalues for numerical conditioning.
+\end{itemize}
+
+\paragraph{Cross-event boundary map $\mathbf{f}_{h_0}$.}
+The boundary-map type sets the update wrapping the matrix exponential and determines whether a parallel scan applies.
+\begin{itemize}
+  \item \textbf{Linear} $\mathbf{f}_{h_0}(h, x, x^+) = \boldsymbol{\Psi}^h_i h + \boldsymbol{\Psi}^x_i x^+$: the recurrence becomes $\mathbf{h}_{i+1}^0 = \mathbf{M}_i\,\mathbf{h}_i^0 + \boldsymbol{\xi}_i$ with $\mathbf{M}_i = \boldsymbol{\Psi}^h_i\,\exp(\boldsymbol{\Lambda}_i \Delta t_i)$ and $\boldsymbol{\xi}_i = (\mathbf{M}_i - \boldsymbol{\Psi}^h_i)\,\boldsymbol{\Lambda}_i^{-1} \mathbf{b}_i + \boldsymbol{\Psi}^x_i \mathbf{x}_{i+1}$. Parallel scan applies via
+\begin{equation}
+(\mathbf{M}_2, \boldsymbol{\xi}_2) \bullet (\mathbf{M}_1, \boldsymbol{\xi}_1) = (\mathbf{M}_2\,\mathbf{M}_1,\;\; \mathbf{M}_2\,\boldsymbol{\xi}_1 + \boldsymbol{\xi}_2),
+\end{equation}
+at $O(\log I)$ depth. Per-interval cost depends on $\boldsymbol{\Psi}^h_i$:
+    \begin{itemize}
+      \item $\boldsymbol{\Psi}^h_i = \mathbf{I}$ (identity, or input-dependent additive): $\mathbf{M}_i$ is diagonal, $\mathbf{M}_2\,\mathbf{M}_1$ is element-wise, $O(d_h)$.
+      \item $\boldsymbol{\Psi}^h_i$ dense (input-dependent state mixing): $\mathbf{M}_i$ is dense, the combine $\mathbf{M}_2\,\mathbf{M}_1$ a dense $d_h\times d_h$ product at $O(d_h^3)$.
+    \end{itemize}
+  \item \textbf{Nonlinear}: the recurrence is not affine, so the parallel scan does not apply. Stage 2 reduces to sequential evaluation with $O(I)$ depth. The matrix exponential cost above is still incurred per interval.
+\end{itemize}
+
+\paragraph{Chunking.}
+The scan depth can be further reduced by dividing $I$ intervals into chunks of size $Q$. Within each chunk, the state at chunk-position $q$ is an affine function of the chunk-start state: $\mathbf{h}_q = \mathbf{G}_q \mathbf{h}_{\mathrm{start}} + \boldsymbol{\nu}_q$, where $\mathbf{G}_q$ and $\boldsymbol{\nu}_q$ can be precomputed without knowing $\mathbf{h}_{\mathrm{start}}$. Three phases:
+\begin{itemize}
+  \item \textbf{Within-chunk precompute}: for diagonal $\mathbf{M}_i$, all $Q$ prefix maps $(\mathbf{G}_q, \boldsymbol{\nu}_q)$ at once via a triangular-masked matrix multiply -- one tensor-core pass, $O(Q^2 d_h)$ work per chunk.
+  \item \textbf{Across-chunk scan}: scan over $I/Q$ composed maps, $O(\log(I/Q))$ depth. Chunking thus trades the work-efficient $O(\log I)$ depth for $O(\log(I/Q))$ at a factor-$Q$ work overhead ($O(I Q d_h)$ vs $O(I d_h)$), from the precompute above.
+  \item \textbf{Within-chunk recovery}: $\mathbf{h}_q = \mathbf{G}_q \mathbf{h}_\mathrm{start} + \boldsymbol{\nu}_q$, one pass.
+\end{itemize}
+
+\paragraph{Cost summary.}
+\begin{center}
+\begin{tabular}{@{}llcc@{}}
+\toprule
+\textbf{$\boldsymbol{\Lambda}$ / $\mathbf{A}$ Structure} & \textbf{$\mathbf{f}_{h_0}$ Type} & \textbf{Work} & \textbf{Depth}$^\ast$ \\
+\midrule
+Scalar / Diagonal                         & Identity / Additive   & $O(I Q d_h)$          & $O(\log(I/Q))$ \\
+Diagonal                                  & Linear input-dep.     & $O(I d_h^3)$          & $O(\log I)^\ddagger$ \\
+Non-diagonal $\mathbf{A}$ (Pad\'e)        & Identity / Additive   & $O(I d_h^3)$          & $O(\log I)^\ddagger$ \\
+Non-diagonal $\mathbf{A}$ (eigendecomp)   & Identity / Additive   & $O(I Q d_h)^\dagger$  & $O(\log(I/Q))$ \\
+any                                       & Nonlinear             & /                     & $O(I)$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+\noindent $^\ast$ depth counts a matrix multiply as one parallel step (the tensor-core model).\\
+$^\dagger$ plus a one-time $O(d_h^3)$ eigendecomposition.\\
+$^\ddagger$ dense $\mathbf{M}$ is not chunkable: dense matrices do not commute, unlike the diagonal case.
+
+
+\subsection{Threshold Crossing Detection and Root-Finding} \label{sec:crossing_detection}
+
+Stage 3 detects all threshold crossings $\{T_{i,c,k}\}$, bounded per cell by $K_\mathrm{bound} = K^\mathrm{within}_\mathrm{bound} + K^\mathrm{jump}_\mathrm{bound}$ (Eq.~\eqref{eq:kmax_sizing}). The boundary crossing is found by the $O(1)$ sign test of Eq.~\eqref{eq:boundary_event_test}; the within-interval crossings, by the methods below:
+
+\begin{center}
+\renewcommand{\arraystretch}{1.3}
+\setlength{\tabcolsep}{5pt}
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llcccc@{}}
+\toprule
+\textbf{Case} & \textbf{Method} & \textbf{$K^\mathrm{within}_\mathrm{bound}$} & \textbf{Work} & \textbf{Depth}$^\dagger$ & \textbf{Gradient}$^\ddagger$ \\
+\midrule
+Scalar real $\boldsymbol{\Lambda}$ (\S\ref{sec:scalar_A_real})        & closed-form $\ln$ (\S\ref{sec:scalar_A_real})                  & $1$                                         & $O(I d_h)$ & $O(\log d_h)$ & AD \\
+Scalar complex $\boldsymbol{\Lambda}$ (\S\ref{sec:scalar_A_complex})  & analytic brackets $+$ Newton (App.~\ref{app:rf_sinusoid}) & $\lceil|\omega_i|\Delta t_i/\pi\rceil{+}1$       & $O(I(d_h + K^\mathrm{within}_\mathrm{bound}))$  & $O(\log d_h + \log\tfrac{1}{\epsilon})$ & IFT \\
+Diag.\ $\mathbf{C}$, real $\lambda$ (\S\ref{sec:diag_diag_real})      & closed-form $\ln$ (\S\ref{sec:diag_diag_real})                 & $1$                                         & $O(I)$ & $O(1)$ & AD \\
+Diag.\ $\mathbf{C}$, complex $\lambda$ (\S\ref{sec:diag_diag_complex})   & analytic brackets $+$ Newton (App.~\ref{app:rf_sinusoid}) & $\lceil|\omega|\Delta t_i/\pi\rceil{+}1$         & $O(I K^\mathrm{within}_\mathrm{bound})$ & $O(\log\tfrac{1}{\epsilon})$ & IFT \\
+General, real $\boldsymbol{\Lambda}$ (\S\ref{sec:diagonal_A_real})    & Ehrlich--Aberth$^\ast$ (App.~\ref{app:rf_aberth})               & $d_h$ & $O(I(K^\mathrm{within}_\mathrm{bound})^{3})$  & $O((K^\mathrm{within}_\mathrm{bound})^{2})$ & IFT \\
+General, complex $\boldsymbol{\Lambda}$ (\S\ref{sec:diagonal_A_complex}) & Ehrlich--Aberth$^\ast$ (App.~\ref{app:rf_aberth})               & $2 d_h + \lceil\omega_{i,\max}\Delta t_i/\pi\rceil$ & $O(I(K^\mathrm{within}_\mathrm{bound})^{3})$  & $O((K^\mathrm{within}_\mathrm{bound})^{2})$ & IFT \\
+\bottomrule
+\end{tabular}%
+}
+\end{center}
+\noindent $^\ast$ low $K^\mathrm{within}_\mathrm{bound}$ keeps the cube cheap (Appendix~\ref{app:rf_aberth}) and the firing sparse ($K^\mathrm{within}_{i,c} \le K^\mathrm{within}_\mathrm{bound}$, Section~\ref{sec:silent_channels}).\\
+$^\dagger$ Depth is per cell (the cells are independent); Work sums over the $I$ intervals.\\
+$^\ddagger$ AD: autodiff; IFT: implicit function theorem (see below).\\
+$\epsilon$ is the root-finding tolerance.
+
+\paragraph{Strategy for the data-dependent root count.}
+In the complex-spectrum cases (Sections~\ref{sec:diagonal_A_complex}, \ref{sec:scalar_A_complex}, \ref{sec:diag_diag_complex}) the within-interval count grows with the mode frequency $\omega_{i,\max}$ and the interval length $\Delta t_i$, both of which vary with the input and, for selective or trainable spectra, drift during training. Sizing the static crossings tensor (Section~\ref{sec:batch_parallel}) therefore needs a data-independent cap, since the GPU requires fixed shapes; two architecture-dependent strategies provide one.
+\begin{itemize}
+  \item \textbf{Constrained spectrum.} Cap the count's inputs by construction: an interval cap $\Delta t_i \leq \Delta t_\mathrm{max}$ and a frequency cap $\omega_{i,\max} \leq \omega_\mathrm{max}$, the latter via a hard clip or a smooth reparametrisation (e.g.\ $\omega = \omega_\mathrm{max}\tanh\tilde\omega$). Each case's count is then fixed and the static pass is exact. Of the eigenvalue, only the \emph{frequency} need be capped, not the decay $\mathrm{Re}[\lambda_{i,m}]$.
+  \item \textbf{Drop on overflow.} Leave the spectrum free and allocate a fixed $K_\mathrm{alloc}$; on the rare cell that exceeds it, keep the earliest $K_\mathrm{alloc}$ crossings and drop the rest. No spectral constraint is needed, at the cost of truncating overflowing cells, which sparse firing (Section~\ref{sec:silent_channels}) keeps rare.
+\end{itemize}
+
+\paragraph{Gradients.}
+A crossing time $T$ is defined implicitly by $g(T, \boldsymbol{\phi}) := \mathrm{Re}[y_c(T; \boldsymbol{\phi})] - \theta_c = 0$. Where the crossing is transversal ($\mathrm{Re}[\dot{y}_c(T)] \neq 0$), the Implicit Function Theorem makes $T(\boldsymbol{\phi})$ differentiable with
+\begin{equation} \label{eq:ift_gradient}
+\frac{\partial T}{\partial \boldsymbol{\phi}} = -\,\frac{\partial \mathrm{Re}[y_c]/\partial \boldsymbol{\phi}\,\big|_{T}}{\mathrm{Re}[\dot{y}_c(T)]}.
+\end{equation}
+This depends only on the converged root $T$ and the local slope $\mathrm{Re}[\dot{y}_c(T)]$, not on the path the solver took, so the method choice never affects the gradient. A tangential crossing ($\mathrm{Re}[\dot{y}_c(T)] = 0$) is exactly where a pair of crossings is created or annihilated, so the count $K_{i,c}$ changes and the forward map is genuinely non-differentiable; such configurations are measure-zero in parameter space and are dropped by the sign-change test.
+
+\subsection{Batch-Level Parallelization} \label{sec:batch_parallel}
+
+All stages map across a batch of $S$ samples with variable event counts $\{J^{(s)}\}_{s=1}^S$. Two padded tensors carry the output, sized along complementary axes:
+\begin{itemize}
+  \item \textbf{Per-cell crossings tensor} $(S, d_y, I, R, K_\mathrm{bound})$ with $R = \max_c R_c$, sentinel-padded for empty slots. Its per-cell shape is \emph{architecturally fixed}: $K_\mathrm{bound}$ and $R$ depend only on the $\boldsymbol{\Lambda}$ structure, the readout (Section~\ref{sec:quantized}), and the spectrum and interval caps (Section~\ref{sec:crossing_detection}), not on the data, so the solver compiles ahead of time per architecture.
+  \item \textbf{Sorted output stream tensor} of length $J_\mathrm{max} = \max_s J^{(s)}$, the one \emph{per-batch} dimension. The count $J^{(s)} = \sum_{i,c,r} K_{i,c,r}^{(s)}$ is read off the solver's valid-root counts, far below the worst case $I \cdot K_\mathrm{bound} \cdot \sum_c R_c$ under sparse firing, so it is sized tightly rather than padded statically.
+\end{itemize}
+
+
+\section{Trainability} \label{sec:silent_channels}
+
+The training loss decomposes as $\mathcal{L} = \mathcal{L}_\mathrm{task} + \eta\,\mathcal{L}_\mathrm{rate}$, with the task losses $\mathcal{L}_\mathrm{task}$ catalogued in Section~\ref{sec:task_losses} and the dead-neuron pathology and its mitigations, including $\mathcal{L}_\mathrm{rate}$, treated in Section~\ref{sec:severity}.
+
+\subsection{Losses} \label{sec:task_losses}
+
+Five task losses on the event-stream output, split by the quantity they operate on:
+\begin{itemize}
+  \item \textbf{Event-time losses}: functions of the per-component first \underline{\textbf{o}}utput event times $T_1^\mathsf{o}(c)$, paired with \underline{\textbf{t}}arget event times $T_j^\mathsf{t}$ in regression. The sentinel $T_1^\mathsf{o}(c) = +\infty$ for unrealised events is clipped via $T \mapsto \min(T, T_\mathrm{max})$ at the loss boundary to keep gradients finite, where $T_\mathrm{max}$ is the sample horizon.
+  \item \textbf{State-readout losses}: integrals of the continuous output $y_c(t)$ over the sample horizon $T_\mathrm{max}$, bypassing event extraction. The integrands depend only on $y_c(t)$, so $+\infty$ event-time sentinels are inert and the loss is well-defined at $n_\mathsf{o} = 0$.
+\end{itemize}
+
+\paragraph{Regression on event timings.}
+Direct supervision on event timestamps. Given target sequence $\{T_j^\mathsf{t}\}_{j=1}^{n_\mathsf{t}}$ and output predictions $\{T_j^\mathsf{o}\}_{j=1}^{n_\mathsf{o}}$, padded to common length:
+\begin{equation} \label{eq:loss_reg}
+\mathcal{L}_{\mathrm{reg}} \;=\; \sum_{j=1}^{\max(n_\mathsf{o}, n_\mathsf{t})} \bigl(\tilde T_j^\mathsf{t} - \tilde T_j^\mathsf{o}\bigr)^2,
+\qquad \tilde T_j^\bullet \;=\; \begin{cases} T_j^\bullet & j \leq n_\bullet, \\ T_{\max} & j > n_\bullet. \end{cases}
+\end{equation}
+At $n_\mathsf{o} = 0$, the event-time contribution to $\partial \mathcal{L}_{\mathrm{reg}} / \partial \boldsymbol\phi$ vanishes.
+
+\paragraph{Classification TTFS (EventProp).}
+Earliest-firing class wins. Output component $c^\mathsf{t}$ is the correct class. With temperatures $\beta_0, \beta_1$ and early-event weight $\alpha$ (after the TTFS loss of Wunderlich \& Pehle~\cite{wunderlich2021eventprop}, adapting the first-spike-time loss of G\"oltz et al.~\cite{goltz2021fast}; as used in Eventax~\cite{eventax2024}):
+\begin{equation} \label{eq:loss_cls}
+\mathcal{L}_{\mathrm{cls}} \;=\; -\log \mathrm{softmax}_c\bigl(-T_1^\mathsf{o}(c)/\beta_0\bigr)\Big|_{c = c^\mathsf{t}}
+                            \;+\; \alpha\,\bigl(e^{T_1^\mathsf{o}(c^\mathsf{t})/\beta_1} - 1\bigr).
+\end{equation}
+The first term is the cross-entropy on negated first-event times. The second term explicitly drives the correct class to fire early. Silent components carry $T_1^\mathsf{o} = T_\mathrm{max}$, softmax-suppressed by the first term, with a silent target additionally exponentially penalised by the second.
+
+\paragraph{Classification $\Delta$-MSE (DelGrad).}
+Margin-based classification when sharp temporal class separation is desired. First-event margin objective (after \cite{goltz2024delgrad}):
+\begin{equation} \label{eq:loss_dmse}
+\mathcal{L}_{\Delta\text{MSE}} \;=\; \frac{1}{2} \sum_{c \neq c^\mathsf{t}} \bigl[(T_1^\mathsf{o}(c) - T_1^\mathsf{o}(c^\mathsf{t})) - \Delta_t\bigr]^2,
+\end{equation}
+with margin hyperparameter $\Delta_t > 0$.
+
+\paragraph{Classification integral readout (Nowotny).}
+The continuous real readout $\mathrm{Re}[y_c(t)]$, with $y_c(t) = (\mathbf{C}_i \mathbf{h}_i)_c + d_{i,c}$, can itself serve as the classification logit (analogous to LIF membrane $V$). Define (after \cite{nowotny2025lossshaping}):
+\begin{align}
+\mathcal{L}_{\mathrm{int}}     &\;=\; -\log \mathrm{softmax}_c\!\Bigl(\textstyle\int_0^{T_\mathrm{max}} \mathrm{Re}[y_c(t)]\,dt\Bigr)\Big|_{c=c^\mathsf{t}}, \label{eq:loss_int} \\
+\mathcal{L}_{\mathrm{int\_exp}} &\;=\; -\log \mathrm{softmax}_c\!\Bigl(\textstyle\int_0^{T_\mathrm{max}} e^{-t/\beta_{\mathrm{decay}}}\, \mathrm{Re}[y_c(t)]\,dt\Bigr)\Big|_{c=c^\mathsf{t}},  \label{eq:loss_int_exp}
+\end{align}
+where $\beta_{\mathrm{decay}} > 0$ controls the exponential weighting of $\mathcal{L}_{\mathrm{int\_exp}}$. Both integrals admit closed-form per-interval evaluation via Eq.~\eqref{eq:component_solution}, no quadrature. Reading the continuous output rather than its events, this loss still trains a silent final-layer component; it cannot reach a silent earlier layer, whose missing events leave the output unaffected.
+
+\paragraph{First-crossing sufficiency (output layer).}
+Both event-time classification losses (Eqs.~\eqref{eq:loss_cls}, \eqref{eq:loss_dmse}) depend only on the per-component \emph{first} output event time $T_1^\mathsf{o}(c)$. At the output layer the crossing solver therefore needs only the leftmost root per cell, not the full set, a per-cell saving when the model is used purely for classification. Hidden layers still emit complete event streams, since downstream cells consume every crossing; this is an output-layer / deployment optimisation only.
+
+
+\subsection{Dead-Neuron Problem} \label{sec:severity}
+
+Event-based SSMs face two competing objectives. Sparsity (for computational efficiency) favours few events per sample, while trainability requires every output component to receive a gradient signal. A component that produces no events propagates no activity and so provides no event-mediated gradient. Whether this is benign or fatal depends on the scope of the silence.
+
+\paragraph{Scope of silence.}
+We classify silence by scope, listing for each level the rescue mechanism that restores trainability:
+\begin{itemize}
+\item[(a)] \textbf{Per-cell silence}: a single cell $(i, c)$ silent within an otherwise firing component-sample. Rescued by other cells $(i', c)$ on the same sample. Working regime of a sparse model, not a pathology.
+\item[(b)] \textbf{Per-sample silence}: component $c$ silent on every interval of one sample. Rescued by other samples in the batch on which $c$ fires; benign in expectation.
+\item[(c)] \textbf{Per-batch silence}: $c$ silent on all $S$ samples of one batch. Rescued by other batches in the epoch; one wasted update.
+\item[(d)] \textbf{Per-epoch silence}: $c$ silent across the entire training run. No rescue: actual failure mode, which the mitigations below must prevent.
+\end{itemize}
+
+\paragraph{Mitigation through initialisation.}
+High variance on threshold-relevant parameters at initialisation makes per-component firing the default rather than the exception. This addresses (b)--(d) at training onset, but does not by itself prevent drift toward silence later in training. The regulariser below picks up that role.
+
+\paragraph{Mitigation through regularisation.}
+A loss on $T$ is undefined for silent cells (no crossing exists), and a loss on the discrete event count $n_c$ is non-differentiable. We use the closest approach of $\mathrm{Re}[y_{i,c}(t)]$ to $\theta_c$ instead. Define, for sample $s$ and output component $c$,
+\begin{equation}
+n_c^{(s)} \;=\; \sum_i K_{i,c}^{(s)}, \qquad
+G_c^{(s)} \;=\; \max\!\bigl(0,\; n_\mathrm{target} - n_c^{(s)}\bigr)^{2}, \qquad
+\rho_c^{(s)} \;=\; \min_{\,i\,:\,K_{i,c}^{(s)} = 0\,} \rho_{i,c}, \label{eq:rate_pieces}
+\end{equation}
+where $n_c^{(s)}$ is the total number of events on component $c$ in sample $s$, $G_c^{(s)}$ is a quadratic gate that vanishes once the component reaches its event budget, and $\rho_{i,c} = \min_{t \in [t_i, t_{i+1})} |\mathrm{Re}[y_{i,c}(t)] - \theta_c|$ is the closest-approach distance on a silent cell. $\rho_{i,c}$ is computed by reusing the forward solver's sampled values for transcendental cases (Sections~\ref{sec:diagonal_A}, \ref{sec:scalar_A_complex}, \ref{sec:diag_diag_complex}), or by the two endpoint evaluations $\mathrm{Re}[y_{i,c}(t_i)], \mathrm{Re}[y_{i,c}(t_{i+1}^-)]$ for closed-form (monotonic) cases (Sections~\ref{sec:scalar_A_real}, \ref{sec:diag_diag_real}), with no extra solver call. The auxiliary loss is
+\begin{equation}
+\mathcal{L}_{\mathrm{rate}} \;=\; \sum_s \sum_{c=1}^{d_y} G_c^{(s)} \cdot \bigl(\rho_c^{(s)}\bigr)^{2}, \label{eq:rate_reg}
+\end{equation}
+weighted by $\eta$, with the $(s,c)$ term taken as $0$ when $c$ has no silent cell ($\{i : K_{i,c}^{(s)} = 0\} = \emptyset$). Default $n_\mathrm{target} = 1$ ensures minimal trainability (each component fires at least once per sample). The regulariser activates on silence levels (b)--(d) and is inert on (a). Because $\rho_{i,c}$ uses only the layer's own readout, $\mathcal{L}_\mathrm{rate}$ supplies a gradient even to a disconnected silent component; applied at every layer, it rescues the hidden-layer silence that the output task losses cannot reach.
+
+Under the multi-threshold extension (Section~\ref{sec:quantized}), the event count $n_c^{(s)}$ sums across all thresholds $\{\theta_{c,r}\}_{r=1}^{R_c}$ and the silent-cell distance generalises to $\rho_{i,c} = \min_{t \in [t_i, t_{i+1}),\, r} |\mathrm{Re}[y_{i,c}(t)] - \theta_{c,r}|$ (minimum over time and thresholds). Any threshold firing releases $G_c^{(s)}$, imposing no per-threshold quota, with the silent gradient pulling toward the nearest threshold rather than any specific one.
+
+
+\section{Model Instantiations} \label{sec:instantiations}
+
+This section maps modern SSM architectures~\cite{s4,s5,lru,mamba} onto the Event-based framework of Sections~\ref{sec:state_dynamics}--\ref{sec:implementation}. Modern SSMs parametrise the per-event forcing $\mathbf{b}_i$ and skip $\mathbf{d}_i$ of Eqs.~\eqref{eq:matrix_ode}--\eqref{eq:output} as linear maps of the input, $\mathbf{b}_i = \mathbf{B}_i\,\mathbf{x}_i$ and $\mathbf{d}_i = \mathbf{D}_i\,\mathbf{x}_i$, with input projection $\mathbf{B}_i \in \mathbb{C}^{d_h \times d_x}$ and skip-connection projection $\mathbf{D}_i \in \mathbb{C}^{d_y \times d_x}$.
+
+\subsection{Multi-Head Architecture} \label{sec:multihead}
+
+A modern multi-head SSM instantiates this framework as $D$ stacked single SSMs, each with per-channel $d_x = d_y = 1$ and $d_h = N$, grouped into heads for parameter sharing. Each channel $(h, p)$ is one block of a layer-level block-diagonal system and produces one output component $c$ of the layer. The per-SSM analysis of Sections~\ref{sec:state_dynamics}--\ref{sec:implementation} applies block-by-block, the layer's full input/output dim is $D$ (one scalar per channel), and the full state dim is $DN$. Three concepts:
+\begin{itemize}
+\item \textbf{Channel}: one independent SSM cell. Hidden state $\mathbf{h}^{(h,p)} \in \mathbb{C}^N$, output $y^{(h,p)} \in \mathbb{C}$. Within a layer, channels' dynamics do not interact. Cross-channel mixing happens only in the layer-level input projection: a single linear map from $\mathbf{x}_i \in \mathbb{C}^D$ to the per-channel parameters $(\boldsymbol{\Lambda}^{(h,p)}_i, \mathbf{B}^{(h,p)}_i, \mathbf{C}^{(h,p)}_i, \mathbf{D}^{(h,p)}_i)$.
+\item \textbf{Head}: a group of $P$ channels that may share parameters. The dynamics matrix $\boldsymbol{\Lambda}$, input projection $\mathbf{B}$, output projection $\mathbf{C}$, and skip $\mathbf{D}$ can each be tied across the $P$ channels of a head, or kept independent (see Section~\ref{sec:arch_comparison}). Even under full sharing, the $P$ channels remain distinct: each is driven by its own scalar input $x^{(h,p)}_i$ and evolves its own $N$-dimensional state $\mathbf{h}^{(h,p)}_i$.
+\item \textbf{Model width}: $D = HP$ total channels, organised into $H$ independent heads of $P$ channels each.
+\end{itemize}
+
+\paragraph{Roles of heads.}
+Parameter sharing is the primary motivation: it reduces the per-head $\boldsymbol{\Lambda}, \mathbf{B}, \mathbf{C}$ parameter count by a factor $P$. With shared $\boldsymbol{\Lambda}$, the per-head update further collapses to a batched matmul over the head's $P$ states, naturally tensor-core-friendly. Independent heads then bring expressivity, each specialising to its own temporal scale.
+
+The full model state is the concatenation of all per-channel hidden states:
+\begin{equation}
+\mathbf{h}_{\mathrm{full}} = \bigl(\underbrace{\mathbf{h}^{(1,1)}, \ldots, \mathbf{h}^{(1,P)}}_{\text{head } 1}, \;\ldots,\; \underbrace{\mathbf{h}^{(H,1)}, \ldots, \mathbf{h}^{(H,P)}}_{\text{head } H}\bigr) \in \mathbb{C}^{DN},
+\end{equation}
+with each $\mathbf{h}^{(h,p)} \in \mathbb{C}^N$. The full dynamics matrix is given by
+\begin{equation} \label{eq:Lambda_full}
+\boldsymbol{\Lambda}_{\mathrm{full}} = \left(\begin{array}{ccc|ccc|c|ccc}
+\colorbox{red!12}{$\boldsymbol{\Lambda}^{(1,1)}$} & & & & & & & & & \\
+& \colorbox{red!12}{$\boldsymbol{\Lambda}^{(1,2)}$} & & & & & & & & \\
+& & \colorbox{red!12}{$\boldsymbol{\Lambda}^{(1,P)}$} & & & & & & & \\
+\hline
+& & & \colorbox{blue!12}{$\boldsymbol{\Lambda}^{(2,1)}$} & & & & & & \\
+& & & & \colorbox{blue!12}{$\boldsymbol{\Lambda}^{(2,2)}$} & & & & & \\
+& & & & & \colorbox{blue!12}{$\boldsymbol{\Lambda}^{(2,P)}$} & & & & \\
+\hline
+& & & & & & \ddots & & & \\
+\hline
+& & & & & & & \colorbox{green!10}{$\boldsymbol{\Lambda}^{(H,1)}$} & & \\
+& & & & & & & & \colorbox{green!10}{$\boldsymbol{\Lambda}^{(H,2)}$} & \\
+& & & & & & & & & \colorbox{green!10}{$\boldsymbol{\Lambda}^{(H,P)}$}
+\end{array}\right)_{\!DN \times DN}
+\end{equation}
+with each $\boldsymbol{\Lambda}^{(h,p)} \in \mathbb{C}^{N \times N}_{\mathrm{diag}}$ the channel dynamics (same colour = head; sharing across $P$ is listed per-architecture below). $\mathbf{B}_{\mathrm{full}} \in \mathbb{C}^{DN \times D}$ and $\mathbf{C}_{\mathrm{full}} \in \mathbb{C}^{D \times DN}$ follow the same partition with $N \times 1$ and $1 \times N$ blocks. $\mathbf{D}_{\mathrm{full}} \in \mathbb{C}^{D \times D}$ is diagonal with per-channel scalar entries.
+
+
+
+\subsection{Comparison Table and Per-Architecture Sharing} \label{sec:arch_comparison}
+
+Several modern architectures map onto the general framework of Section~\ref{sec:output_timing} as special cases, each tied to the case that fixes its output-timing method and from which its crossing bound and gradient mode follow (Section~\ref{sec:crossing_detection}); the per-architecture details below give the specifics.
+
+\begin{center}
+\renewcommand{\arraystretch}{1.3}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llccll@{}}
+\toprule
+\textbf{Architecture} & \textbf{Case} & \textbf{$\mathbf{D}$} & \textbf{$\mathbf{f}_{h_0}$} & \textbf{Input-dep.} & \textbf{Sharing} \\
+\midrule
+Mamba-1 & General, real $\boldsymbol{\Lambda}$ (\S\ref{sec:diagonal_A_real}) & Yes & Identity & $\boldsymbol{\Lambda}^\dag, \mathbf{B}, \mathbf{C}$ & None ($D$ indep.) \\
+Mamba-2 & Scalar real $\boldsymbol{\Lambda}$ (\S\ref{sec:scalar_A_real}) & Yes & Identity & $\lambda_i^\dag, \mathbf{B}, \mathbf{C}$ & $\lambda_i, \mathbf{B}_i, \mathbf{C}_i$ across $P$ \\
+Mamba-3 & General, complex $\boldsymbol{\Lambda}$ (\S\ref{sec:diagonal_A_complex}) & Yes & Identity & $\boldsymbol{\Lambda}, \mathbf{B}, \mathbf{C}$ & $\boldsymbol{\Lambda}, \mathbf{B}, \mathbf{C}$ across $P$ \\
+minGRU  & Diag.\ $\mathbf{C}$, real $\lambda$ (\S\ref{sec:diag_diag_real}) & No  & Identity & $\boldsymbol{\Lambda}, \mathbf{B}$ & None \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent
+$^\dag$ input dependence inherited solely from the selective step size $\Delta_t$ of the discrete-time original, which rescales a static spectrum ($\boldsymbol{\Lambda}_i = \Delta_i\,\boldsymbol{\Lambda}$); Mamba-3's spectrum is data-dependent beyond $\Delta_t$.
+
+\paragraph{Per-architecture details.} With explicit $(h, p)$ indexing:
+\begin{itemize}
+\item \textbf{Mamba-1}~\cite{mamba}: $D$ independent channels ($H = D$, $P = 1$), with selective $\boldsymbol{\Lambda}^{(h)}_i = \Delta^{(h)}_i\,\boldsymbol{\Lambda}^{(h)}$ (step-size rescaling of a static diagonal) and selective $\mathbf{B}^{(h)}_i, \mathbf{C}^{(h)}_i$.
+\item \textbf{Mamba-2}~\cite{mamba2}: $H$ heads of $P$ channels, with a single scalar $\lambda^{(h)}_i$ per head (selective, shared across the $N$ state modes and the $P$ channels).
+\item \textbf{Mamba-3}~\cite{mamba3}: $H$ heads of $P$ channels, with $\boldsymbol{\Lambda}^{(h)}_i, \mathbf{B}^{(h)}_i, \mathbf{C}^{(h)}_i$ shared across $p$ (multi-value-attention / SSD head structure, as in Mamba-2); $\boldsymbol{\Lambda}^{(h)}_i$ is fully selective -- decay and rotation are separate data-dependent projections. Eigenvalues are stored as conjugate pairs, so the realification of Section~\ref{sec:realification} applies with lossless Real-part readout.
+\item \textbf{minGRU}~\cite{mingru}: per channel $\mathbf{C} = \mathbf{I}$ ($d_h = d_y$), $\lambda_{i,c} = -z_{i,c}$ (update gate), $b_{i,c} = z_{i,c}\tilde{h}_{i,c}$ (candidate state), $\mathbf{D} = \mathbf{0}$ (no skip connection). The identity $\mathbf{C}$ forces $d_h = d_y = 1$ at the per-channel SSM (hence the multi-head wrapper has $N = 1$ -- one state mode per channel). The layer's expressive capacity comes from the $D = HP$ independent channels rather than from per-channel state expansion. This is the continuous-time lift of minGRU (the discrete update is recovered only as the first-order expansion in $z$).
+\end{itemize}
+
+
+\section{Event Delays} \label{sec:delays}
+
+The framework supports an optional delay matrix
+\begin{equation}
+\boldsymbol{\tau} \in [0, \tau_\mathrm{max}]^{d_x \times d_y}, \qquad \tau_{n,c} = \tau_\mathrm{max}\,\sigma(\tilde\tau_{n,c}), \label{eq:delay_matrix}
+\end{equation}
+where $\tau_{n,c}$ is indexed by source channel $n = 1,\ldots,d_x$ and target $c = 1,\ldots,d_y$, $\sigma$ is the standard sigmoid, and $\tau_\mathrm{max} > 0$ is a hyperparameter upper bound on causal delay (shifted-sigmoid parametrisation, after \cite{goltz2024delgrad}). The delay acts on input-event times by
+\begin{equation}
+t_i \;\longmapsto\; t_i + \tau_{n,c}, \label{eq:delay_input_shift}
+\end{equation}
+so neuron $c$ sees input channel $n$'s event at $t_i + \tau_{n,c}$ rather than $t_i$. The shifted events are sorted at the layer input to produce neuron $c$'s monotonic input stream. Gradients are exact with $\partial(t_i + \tau_{n,c})/\partial \tau_{n,c} = 1$. The default $\boldsymbol{\tau} = \mathbf{0}$ recovers the no-delay case.
+
+\subsection{Structured forms of $\boldsymbol{\tau}$} \label{sec:delay_structured}
+
+Three natural sparsity patterns on $\boldsymbol{\tau} \in \mathbb{R}^{d_x \times d_y}$ (rows: source; columns: target), named after the biological ``channel = neuron'' convention:
+\begin{itemize}
+\item \textbf{Synaptic}: $\boldsymbol{\tau}$ unconstrained ($d_x \cdot d_y$ params), one delay per (source, target) pair. Forces $d_y$ independent shifted input streams, one per output neuron, each with its own state propagation, multiplying the layer's sort and scan cost by $d_y$.
+\item \textbf{Axonal}: row-uniform $\tau_{n,c} = \tau^{\mathrm{ax}}_n$ ($d_x$ params), one delay per upstream source neuron's axon (a per-source conduction delay, shared across all targets). In a stacked network this is algebraically equivalent to the upstream layer applying the same shift to all its outgoing crossings $\tilde T_{i,n,k}(\tau^{\mathrm{ax}}_n) = \tilde T_{i,n,k}(0) + \tau^{\mathrm{ax}}_n$: a producer-side post-emission shift, no per-target state replication required.
+\item \textbf{Dendritic}: column-uniform $\tau_{n,c} = \tau^{\mathrm{den}}_c$ ($d_y$ params), one delay per target neuron's dendritic integration (a per-target delay, shared across all upstream sources). Since each target $c$ owns an independent, time-translation-invariant SSM (Section~\ref{sec:multihead}), this common shift of all of $c$'s inputs rigidly translates its crossings, $\tilde T_{i,c,k}(\tau^{\mathrm{den}}_c) = \tilde T_{i,c,k}(0) + \tau^{\mathrm{den}}_c$: the consumer-side mirror of the axonal shift, with no per-target state replication or extra sort.
+\end{itemize}
+
+\subsection{Connection to Discrete-Time Convolutions} \label{sec:delays_conv_equivalence}
+
+A window-$W$ causal depthwise conv1d $x'(t_i) = \sum_{w=0}^{W-1} \kappa_w\,x(t_{i-w})$ (the pre-mixer in modern SSM stacks) admits two exact continuous-time realisations within this framework, neither requiring a new engine primitive.
+
+\begin{itemize}
+\item[(a)] \textbf{As learned synaptic delays.} The convolution is the discrete restriction of $\sum_{w=0}^{W-1} \kappa_w\,x(t - \tau_w)$ with $\tau_w = w\,\delta t$ ($\delta t$ the original sample spacing; $\kappa_w$ learned). Promoting $\tau_w$ to a learned parameter makes this strictly more expressive. The realisation uses the synaptic form of $\boldsymbol{\tau}$ above with $W$ outgoing copies per input; the copies form $W$ input channels whose tap weights $\kappa_w$ are absorbed into the consuming layer's input projection $\mathbf{B}$ (keeping $\kappa_w$ learnable). Cost: $W$ sorts per layer.
+\item[(b)] \textbf{As a stacked fast SSM.} The convolution is also $(x \ast \kappa)(t) = \int x(s)\,\kappa(t-s)\,\mathrm{d}s$, with $\kappa$ realisable as the impulse response of a small fast SSM (high-decay $\boldsymbol{\Lambda}$, small $d_h$, linear readout). Stacking such a layer before the main SSM realises the conv smoothly in continuous time. Cost: one extra cheap SSM layer.
+\end{itemize}
+
+At finite parameter budget the two realisations live in incomparable function classes: (a) is a sparse Dirac comb, (b) is a smooth $d_h$-dimensional exponential basis. Neither spans the other at finite order: Dirac demands $|\mathrm{Re}[\lambda]| \to \infty$ in (b), exponentials demand $W \to \infty$ with dense $\tau_w$ in (a). Pick (a) for sharp time shifts (e.g.\ conv1d parity), pick (b) for smooth low-order analog filters.
+
+\appendix
+
+\newpage
+\section{Notation Reference} \label{sec:SI}
+
+{\small
+\renewcommand{\arraystretch}{0.95}
+\begin{longtable}{@{}l p{0.80\textwidth}@{}}
+\toprule
+\textbf{Symbol} & \textbf{Description} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Symbol} & \textbf{Description} \\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+\bottomrule
+\endlastfoot
+\multicolumn{2}{l}{\textit{Indexing.}} \\
+$i$, $I$ & Input event (= interval) index $i = 0, \ldots, I-1$; $I$ = total input events per sample \\
+$j$, $J$ & Output event index (post-sort) $j = 1, \ldots, J$; $J \leq I \cdot K_\mathrm{bound} \cdot \sum_c R_c$ \\
+$c$ & Output component index $c = 1, \ldots, d_y$ (e.g.\ $T_{i,c}$, $y_c$, $\theta_c$) \\
+$m$ & State mode index $m = 1, \ldots, d_h$ (e.g.\ $\lambda_{i,m}$, $h_{i,m}$, $b_{i,m}$) \\
+$k$ & Per-cell crossing index $k = 1, \ldots, K_{i,c}$ (within cell $(i, c)$) \\
+$K_{i,c}, K_\mathrm{bound}$ & Per-cell crossing count and its static bound, $K_{i,c} \leq K_\mathrm{bound}$ (sample form $K_{i,c}^{(s)}$, §\ref{sec:silent_channels}); split into within/jump (below) \\
+$K^\mathrm{within}_{i,c}, K^\mathrm{jump}_{i,c}$ & Actual interior / boundary ($\in\{0,1\}$, sign test) crossings in cell $(i,c)$ (§\ref{sec:diagonal_A}) \\
+$K^\mathrm{within}_\mathrm{bound}, K^\mathrm{jump}_\mathrm{bound}$ & Static bounds: case-dependent interior bound (§\ref{sec:diagonal_A}--\ref{sec:diag_diag}); boundary bound $\in\{0,1\}$, $=1$ iff a boundary jump is possible \\
+$r$, $R_c$ & Threshold index and per-component count $r = 1, \ldots, R_c$ (§\ref{sec:quantized}) \\
+$l$ & Layer index in a stacked architecture \\
+$q$, $Q$ & Within-chunk position $q = 0, \ldots, Q-1$; $Q$ = chunk size (§\ref{sec:parallel_scan}) \\
+$s$, $S$ & Batch sample index $s = 1, \ldots, S$ (§\ref{sec:batch_parallel}) \\
+$n$ & Delay source-channel index $n = 1, \ldots, d_x$ (§\ref{sec:delays}; vs.\ event-count scalars $n_c, n_\mathrm{target}, n_\mathsf{o}, n_\mathsf{t}$) \\
+\midrule
+\multicolumn{2}{l}{\textit{SSM dimensions (Sections~\ref{sec:state_dynamics}--\ref{sec:implementation}).}} \\
+$d_x, d_h, d_y$ & Input / hidden / output dim of the single SSM. In §\ref{sec:instantiations}: $d_x = d_y = 1$, $d_h = N$ per channel; layer-level $D$ / $DN$ / $D$ \\
+\midrule
+\multicolumn{2}{l}{\textit{Continuous-time model and propagation (single SSM, per interval $i$; Sections~\ref{sec:event_model}--\ref{sec:output_timing},~\ref{sec:parallel_scan}).}} \\
+$\mathbf{x}_i, \mathbf{h}_i, \mathbf{h}_i^0, \mathbf{y}_i$ & Input, hidden state, interval-initial state, output; $\mathbf{y}_i = \mathbf{C}_i\mathbf{h}_i + \mathbf{d}_i$, component $y_{i,c}$ (crossings on $\mathrm{Re}[y_{i,c}]$) \\
+$\mathbf{A}_i, \boldsymbol{\Lambda}_i, \lambda_{i,m}$ & Dynamics matrix; its diagonal (eigen) form; mode-$m$ eigenvalue $\sigma_{i,m} + \ii\,\omega_{i,m}$ (decay, frequency) \\
+$\mathbf{b}_i;\ \mathbf{C}_i, C_{i,c,m};\ \mathbf{d}_i, d_{i,c}$ & Forcing; readout and skip (matrix and entry of each). In §\ref{sec:instantiations}: $\mathbf{b}_i = \mathbf{B}_i\mathbf{x}_i$, $\mathbf{d}_i = \mathbf{D}_i\mathbf{x}_i$ \\
+$t_i, \Delta t_i, T_{i,c,k}$ & Event time $i$; interval length $\Delta t_i = t_{i+1} - t_i$; $k$-th crossing time in cell $(i,c)$ \\
+$\theta_c, \tilde\theta_{i,c}, \tilde\theta'_{i,c}$ & Threshold for $c$; less skip $d_{i,c}$; less steady-state offset (App.~\ref{app:zerocount}) \\
+$\mathbf{f}_{h_0}, \boldsymbol{\zeta};\ \boldsymbol{\Psi}^{h}_i, \boldsymbol{\Psi}^{x}_i$ & Cross-event boundary map (Eq.~\eqref{eq:cross_event_continuity}) and its parameters; its linear-form state / input gains \\
+$\mathbf{V}_i;\ \mathbf{M}_i, \boldsymbol{\xi}_i;\ \mathbf{G}_q, \boldsymbol{\nu}_q$ & Eigenvectors ($\mathbf{A}_i = \mathbf{V}_i \boldsymbol{\Lambda}_i \mathbf{V}_i^{-1}$); scan transition / offset; chunk prefix map / offset (§\ref{sec:parallel_scan}) \\
+$X^\star$ & Realified ($\mathbb{C} \to \mathbb{R}^{2 \times 2}$-block) form of a complex matrix/vector $X$ (Section~\ref{sec:realification}) \\
+\midrule
+\multicolumn{2}{l}{\textit{Multi-threshold readout (Section~\ref{sec:quantized}).}} \\
+$\Theta_c$, $\theta_{c,r}$ & Ordered threshold set for $c$ (Eq.~\eqref{eq:threshold_set}); $r$-th threshold, $r = 1, \ldots, R_c$ \\
+$x_{i,c}^{l+1}(t)$, $v_{c,r}$ & Next-layer input on channel $c$: $\mathcal{Q}(\mathrm{Re}[y_{i,c}(t)], \Theta_c)$ (Eq.~\eqref{eq:quantized_output}); $v_{c,r}$ the value of the level containing $\mathrm{Re}[y_{i,c}]$ \\
+\midrule
+\multicolumn{2}{l}{\textit{Trainability (Section~\ref{sec:silent_channels}).}} \\
+$\boldsymbol{\phi}$ & Trainable layer parameters: $(\boldsymbol{\alpha}, \boldsymbol{\beta}, \boldsymbol{\gamma}, \boldsymbol{\delta})$ of Eqs.~\eqref{eq:fa}--\eqref{eq:fd}, plus $\boldsymbol{\zeta}$ (Eq.~\eqref{eq:cross_event_continuity}) when $\mathbf{f}_{h_0}$ is non-trivial \\
+$\mathcal{L}, \mathcal{L}_\mathrm{rate}, \eta$ & Task loss; rate regulariser (Eq.~\eqref{eq:rate_reg}); its weight \\
+$n_c^{(s)}$, $n_\mathrm{target}$ & Event count on component $c$ in sample $s$; per-component target count \\
+$G_c^{(s)}$ & Quadratic firing-budget gate (Eq.~\eqref{eq:rate_pieces}) \\
+$\rho_{i,c}$, $\rho_c^{(s)}$ & Closest-approach distance on cell $(i,c)$; minimum over silent cells of $c$ in sample $s$ \\
+\midrule
+\multicolumn{2}{l}{\textit{Task losses (Section~\ref{sec:task_losses}).}} \\
+$T_1^\mathsf{o}(c)$, $T_{\max}$ & First event time on component $c$ ($= +\infty$ if silent, clipped to $T_{\max}$); $T_{\max}$ = sample horizon \\
+$c^\mathsf{t}$ & Correct-class (target) output component in $\mathcal{L}_\mathrm{cls}, \mathcal{L}_{\Delta\mathrm{MSE}}, \mathcal{L}_\mathrm{int}, \mathcal{L}_\mathrm{int\_exp}$ \\
+$\mathcal{L}_{\mathrm{reg}}$ & Regression on event timings (Eq.~\eqref{eq:loss_reg}) \\
+$\mathcal{L}_{\mathrm{cls}}$ & TTFS classification, eventax-form (Eq.~\eqref{eq:loss_cls}); temperatures $\beta_0, \beta_1$, early-event weight $\alpha$ \\
+$\mathcal{L}_{\Delta\text{MSE}}$ & First-event margin classification, DelGrad-form (Eq.~\eqref{eq:loss_dmse}); margin $\Delta_t$ \\
+$\mathcal{L}_{\mathrm{int}}, \mathcal{L}_{\mathrm{int\_exp}}$ & State-readout CE, Nowotny-form (Eqs.~\eqref{eq:loss_int},~\eqref{eq:loss_int_exp}); decay scale $\beta_{\mathrm{decay}}$ \\
+\midrule
+\multicolumn{2}{l}{\textit{Multi-head structure (Section~\ref{sec:instantiations}).}} \\
+$h$, $H$ & Head index $h = 1, \ldots, H$; $H$ = number of heads \\
+$p$, $P$ & Within-head channel index $p = 1, \ldots, P$; $P$ = channels per head \\
+$D$, $N$ & Model width $D = HP$ (total channels); state-expansion factor $N$ = per-channel state dim ($= d_h$) \\
+$(h,p)$ vs.\ $c$ & Superscript $(h,p)$ selects a channel's parameters (e.g.\ $\boldsymbol{\Lambda}^{(h,p)}$); subscript $c$ indexes a layer output (e.g.\ $T_{i,c}$) \\
+\midrule
+\multicolumn{2}{l}{\textit{Event delays (Section~\ref{sec:delays}, optional).}} \\
+$\boldsymbol{\tau}$, $\tau_{n,c}$ & Delay matrix $\in \mathbb{R}_{\geq 0}^{d_x \times d_y}$ (Eq.~\eqref{eq:delay_matrix}): synaptic (free), axonal $\tau^{\mathrm{ax}}_n$ (row-uniform per source), dendritic $\tau^{\mathrm{den}}_c$ (column-uniform per target) \\
+$\tilde T_{i,c,k}$ & Emission time under shifted inputs $t_i \to t_i + \tau_{n,c}$; axonal: $\tilde T_{i,n,k}(\mathbf{0}) + \tau^{\mathrm{ax}}_n$ \\
+\midrule
+\multicolumn{2}{l}{\textit{Constants.}} \\
+$\ii$ & Imaginary unit (upright; the italic $i$ is the input-event index) \\
+\end{longtable}
+}
+
+\paragraph{Notation hazard: $D, \mathbf{D}, \mathbf{d}, d_\bullet$.}
+The letter ``D/d'' carries four meanings, set apart by typography: the non-bold scalar $D = HP$, the multi-head model width (§\ref{sec:instantiations}); the bold matrix $\mathbf{D}_i$ (per-channel $\mathbf{D}^{(h,p)}_i$), the skip projection in $\mathbf{d}_i = \mathbf{D}_i\mathbf{x}_i$ (§\ref{sec:instantiations}); the bold vector $\mathbf{d}_i \in \mathbb{C}^{d_y}$ (entry $d_{i,c}$), the per-event output skip (§\ref{sec:state_dynamics}--\ref{sec:implementation}); and the non-bold $d_x, d_h, d_y$, the single-SSM dimensions. The closest-approach distance uses $\rho_{i,c}$ (§\ref{sec:silent_channels}) to avoid further overload.
+
+
+\section{Real-zero counts for exponential polynomials} \label{app:zerocount}
+
+The threshold-crossing target is the real readout $\mathrm{Re}[y_c]$ (Section~\ref{sec:output_timing}), so the within-interval bound $K^\mathrm{within}_\mathrm{bound}$ of Section~\ref{sec:diagonal_A} counts the real zeros, on $[t_i, t_{i+1})$, of the real-valued crossing function. Writing the state readout of Eq.~\eqref{eq:transcendental_diag_A} with the per-mode coefficient $w_{i,c,m} := C_{i,c,m}(h_{i,m}^0 + b_{i,m}/\lambda_{i,m})$ and symmetrising,
+\begin{equation}
+g(t) \;=\; \mathrm{Re}\left[\sum_{m=1}^{d_h} w_{i,c,m}\,e^{\lambda_{i,m}(t-t_i)}\right] - \tilde\theta'_{i,c}
+     \;=\; \tfrac12\!\sum_{m=1}^{d_h}\!\bigl(w_{i,c,m}\,e^{\lambda_{i,m}(t-t_i)} + \overline{w_{i,c,m}}\,e^{\overline{\lambda_{i,m}}(t-t_i)}\bigr) - \tilde\theta'_{i,c}, \label{eq:crossing_realsum}
+\end{equation}
+a real-valued exponential sum with the conjugate-closed exponent set $\{\lambda_{i,m}\}_m \cup \{\overline{\lambda_{i,m}}\}_m \cup \{0\}$, where the real constant $\tilde\theta'_{i,c}$ collects the exponent-$0$ terms ($\tilde\theta_{i,c}$ and the asymptotic state value $\mathrm{Re}\left[\sum_m C_{i,c,m}b_{i,m}/\lambda_{i,m}\right]$). We bound its real zeros in two regimes.
+
+\paragraph{Real exponents.}
+When all $\lambda_{i,m} \in \mathbb{R}$ the readout $g$ is itself a real exponential sum over the $d_h$ rates plus a constant offset, $n = d_h + 1$ distinct real exponents. Such sums form an extended Chebyshev system, so one with $n$ terms has at most $n - 1$ real zeros, the exponential analogue of Descartes' rule of signs~\cite{voorhoeve1979}. Hence $K^\mathrm{within}_\mathrm{bound} = d_h$.
+
+\paragraph{Complex exponents.}
+Voorhoeve's oscillation theorem~\cite{voorhoeve1976} bounds the real zeros of an exponential sum with $n$ distinct complex exponents $\{\mu_k\}$ on an interval of length $L$ by
+\begin{equation}
+N \;\leq\; (n - 1) + \frac{L\,A}{2\pi}, \qquad A \;=\; \max_k \mathrm{Im}[\mu_k] - \min_k \mathrm{Im}[\mu_k],
+\end{equation}
+the imaginary spread $A$ of the exponents. For $g$ of Eq.~\eqref{eq:crossing_realsum} the exponents are $\sigma_{i,m} \pm \ii\,\omega_{i,m}$ ($\sigma_{i,m} = \mathrm{Re}[\lambda_{i,m}]$, $\omega_{i,m} = \mathrm{Im}[\lambda_{i,m}]$) plus $0$, so the spread is $A = 2\,\omega_{i,\max}$ with $\omega_{i,\max} = \max_m|\omega_{i,m}|$, the interval length is $L = \Delta t_i$, and the distinct-exponent count is $n = 2 d_h + 1$ in general. Coincident exponents only lower $n$ (the diagonal parametrisation introduces no polynomial factor), so $n = 2 d_h + 1$ remains a valid upper bound. Hence the real-zero count is at most $2 d_h + \omega_{i,\max}\,\Delta t_i/\pi$; rounding the frequency term up to the integer allocation size,
+\begin{equation}
+K^\mathrm{within}_\mathrm{bound} \;=\; 2 d_h + \left\lceil\frac{\omega_{i,\max}\,\Delta t_i}{\pi}\right\rceil, \label{eq:voorhoeve_real}
+\end{equation}
+the leading term halving to $d_h$ for a conjugate-symmetric spectrum (Section~\ref{sec:realification}; Mamba-3), where $\{\lambda_{i,m}\}_m$ is already closed under conjugation so $n = d_h + 1$.
+
+\paragraph{Use.}
+For a single mode ($d_h = 1$) Eq.~\eqref{eq:voorhoeve_real} gives $2 + \lceil\omega\,\Delta t_i/\pi\rceil$, one looser than the sharp elementary count $\lceil\omega\,\Delta t_i/\pi\rceil + 1$ of Section~\ref{sec:diag_diag_complex}; we use the elementary form for a single mode and Eq.~\eqref{eq:voorhoeve_real} in general.
+
+
+\section{Root-finding: methods and zero isolation} \label{app:rootfind}
+This appendix details the two transcendental solvers of Section~\ref{sec:crossing_detection} (the closed-form cases are the boxed solutions of Sections~\ref{sec:scalar_A_real} and~\ref{sec:diag_diag_real}) and the isolation guarantee underlying their bracketing and the count bounds of Appendix~\ref{app:zerocount}.
+
+\subsection{Single damped sinusoid} \label{app:rf_sinusoid}
+A single damped sinusoid arises for diagonal $\mathbf{C}$ with complex $\lambda_{i,c} = \sigma + \ii\,\omega$ (Section~\ref{sec:diag_diag_complex}) and for scalar complex $\boldsymbol{\Lambda}$ (Section~\ref{sec:scalar_A_complex}), where all modes share one frequency; in either case the readout is $\mathrm{Re}[y_{i,c}(t)] = A\,e^{\sigma(t-t_i)}\cos(\omega(t-t_i) + \psi) + \mathrm{Re}[y_{i,c}(\infty)]$ (with $A = |w_{i,c}|$, $\psi = \arg w_{i,c}$ in the diagonal-$\mathbf{C}$ case). Differentiating, its stationary points satisfy $\tan(\omega\tau + \psi) = \sigma/\omega$, i.e.\ lie at
+\begin{equation} \label{eq:sinusoid_extrema}
+\tau_k = \frac{\arctan(\sigma/\omega) - \psi + k\pi}{\omega}, \qquad k \in \mathbb{Z},
+\end{equation}
+equally spaced $\pi/|\omega|$ apart, with $\mathrm{Re}[y_{i,c}]$ monotone between consecutive stationary points. The at most $\lceil|\omega|\Delta t_i/\pi\rceil$ such points in $[t_i, t_{i+1})$, together with the two endpoints, partition the interval into at most $\lceil|\omega|\Delta t_i/\pi\rceil + 1$ brackets each holding at most one crossing, so bracketing is \emph{analytic} and needs no search; each bracketed crossing is then refined to machine precision by a fixed budget of Newton steps. Per-cell work is $O(K^\mathrm{within}_\mathrm{bound})$ with $K^\mathrm{within}_\mathrm{bound} = \lceil|\omega|\Delta t_i/\pi\rceil + 1$ (one bracket per monotone segment), at the fixed depth of the Newton refinement.
+
+\subsection{General exponential sum: Chebyshev proxy and Ehrlich--Aberth} \label{app:rf_aberth}
+For the general case (Section~\ref{sec:diagonal_A}) the crossing function $g(t) = \mathrm{Re}\left[\sum_m w_{i,c,m}\,e^{\lambda_{i,m}(t-t_i)}\right] - \tilde\theta'_{i,c}$ (Eq.~\eqref{eq:crossing_realsum}) is entire, so its Chebyshev interpolant on $[t_i, t_{i+1})$ converges geometrically to machine precision: a degree-$n$ proxy suffices. The zero \emph{count} and the resolving \emph{degree} have different drivers: the number of real zeros is at most $K^\mathrm{within}_\mathrm{bound}$, set by the frequencies alone (Appendix~\ref{app:zerocount}), whereas the degree $n$ for geometric convergence scales with the full modulus $\max_m|\lambda_{i,m}|\,\Delta t_i$, into which the decay $\mathrm{Re}[\lambda_{i,m}]$ also enters. Thus $n \approx K^\mathrm{within}_\mathrm{bound}$ only when oscillation dominates; under strong decay or a long interval $n$ can exceed $K^\mathrm{within}_\mathrm{bound}$, and the interval is domain-split into panels short enough to keep $n$ moderate. The proxy is formed by a discrete cosine transform of $g$ sampled at $n{+}1$ Chebyshev nodes ($O(n\,d_h)$), and all $n$ of its roots are found simultaneously by the Ehrlich--Aberth iteration~\cite{ehrlich1967,aberth1973}, as in Chebyshev-proxy rootfinding~\cite{boyd2014} and the robust polynomial solver~\cite{binirobol2014}, which parallelises across the per-cell batch. The real roots in $[t_i, t_{i+1})$ are retained and polished on the \emph{exact} $g$ by Newton, so accuracy is not limited by the proxy. Per-cell work is $O(n\,d_h + n^3)$ and parallel depth $O(\log d_h + n^2)$ in the proxy degree $n$. In the oscillation-dominated regime $n \approx K^\mathrm{within}_\mathrm{bound}$ and this is the table's $O((K^\mathrm{within}_\mathrm{bound})^3)$ and $O((K^\mathrm{within}_\mathrm{bound})^2)$ (using $d_h \le K^\mathrm{within}_\mathrm{bound}$); strong decay raises $n$ and adds a domain-splitting factor, so the method is preferred while $n$ stays moderate, the regime of Eq.~\eqref{eq:kmax_sizing}.
+
+\subsection{Zero isolation} \label{app:rf_isolation}
+On interval $i$ the crossing function $g(t)$ of Eq.~\eqref{eq:crossing_realsum} is the real part of an exponential polynomial, real-analytic on $[t_i, t_{i+1})$.
+
+\paragraph{No uniform separation.} Consecutive zeros of $g$ can be arbitrarily close while the total count stays bounded (the gap admits no lower bound uniform in the coefficients), so the count bounds of Section~\ref{sec:diagonal_A} and Appendix~\ref{app:zerocount} do not imply that a fixed uniform grid isolates the zeros, and no data-independent grid spacing can; isolation must be adaptive.
+
+\paragraph{Detection and termination.} Rigorous isolation rests on two facts, neither needing a minimum-gap assumption. \emph{Detection (Rolle).} $g'$ shares the exponent set of $g$ (only the constant offset drops), so it too has at most $K^\mathrm{within}_\mathrm{bound}$ real zeros, and by Rolle's theorem consecutive zeros of $g$ are separated by a critical point; evaluating $g$ at the interior critical points of a bracket (the zeros of $g'$) certifies whether it hides an even cluster of crossings. \emph{Termination (analyticity).} As $g$ is real-analytic and not identically zero, its zeros on $[t_i, t_{i+1})$ are finite (at most $K^\mathrm{within}_\mathrm{bound}$) and isolated, separated by some positive, data-dependent gap; adaptive refinement of flagged brackets reaches a resolution below that gap in finitely many steps and isolates every zero. Thus $K^\mathrm{within}_\mathrm{bound}$ bounds the \emph{number} of zeros while the refinement \emph{depth} is set by the actual spacing; both hold for real and complex $\boldsymbol{\Lambda}$ alike.
+
+\paragraph{Realisation.} How isolation is achieved depends on the execution model. A dense parallel pass (GPU) runs every lane through one \emph{fixed} scheme (the per-half-period brackets of Appendix~\ref{app:rf_sinusoid} or the Chebyshev proxy of Appendix~\ref{app:rf_aberth}, then a fixed Newton budget), resolving every cluster coarser than the fixed resolution; finer near-tangential pairs are missed with positive but resolution-controlled probability (only exact tangencies are measure-zero; cf.\ the Gradients paragraph of Section~\ref{sec:crossing_detection}). Genuinely adaptive refinement, set by the actual zero spacing, is available where lanes are individually skippable (event-driven / analog execution, Section~\ref{sec:realification}), and isolates every zero there.
+
+
+{\footnotesize
+\begin{thebibliography}{19}
+\setlength{\itemsep}{1pt}
+\bibitem{eventax2024} L.~K\"onig, M.~Kuhn, D.~Kappel, A.~Subramoney, ``Training event-based neural networks with exact gradients via differentiable ODE solving in JAX,'' 2024. \url{https://github.com/efficient-scalable-machine-learning/eventax}.
+\bibitem{goltz2024delgrad} J.~G\"oltz, J.~Weber, L.~Kriener, S.~Billaudelle, P.~Lake, J.~Schemmel, M.~Payvand, M.~A.~Petrovici, ``DelGrad: Exact event-based gradients for training delays and weights on spiking neuromorphic hardware,'' arXiv:2404.19165, 2024.
+\bibitem{nowotny2025lossshaping} T.~Nowotny, J.~P.~Turner, J.~C.~Knight, ``Loss shaping enhances exact gradient learning with Eventprop in spiking neural networks,'' Neuromorphic Comput.\ Eng., vol.~5, no.~1, 014001, 2025.
+\bibitem{wunderlich2021eventprop} T.~C.~Wunderlich, C.~Pehle, ``Event-based backpropagation can compute exact gradients for spiking neural networks,'' Sci.\ Rep., vol.~11, 12829, 2021.
+\bibitem{goltz2021fast} J.~G\"oltz et al., ``Fast and energy-efficient neuromorphic deep learning with first-spike times,'' Nature Mach.\ Intell., vol.~3, pp.~823--835, 2021.
+\bibitem{s4} A.~Gu, K.~Goel, C.~R\'e, ``Efficiently modeling long sequences with structured state spaces,'' ICLR, 2022. arXiv:2111.00396.
+\bibitem{s5} J.~T.~H. Smith, A.~Warrington, S.~W. Linderman, ``Simplified state space layers for sequence modeling,'' ICLR, 2023. arXiv:2208.04933.
+\bibitem{lru} A.~Orvieto, S.~L. Smith, A.~Gu, A.~Fernando, C.~Gulcehre, R.~Pascanu, S.~De, ``Resurrecting recurrent neural networks for long sequences,'' ICML, 2023. arXiv:2303.06349.
+\bibitem{mamba} A.~Gu, T.~Dao, ``Mamba: Linear-time sequence modeling with selective state spaces,'' arXiv:2312.00752, 2023.
+\bibitem{mamba2} T.~Dao, A.~Gu, ``Transformers are SSMs: generalized models and efficient algorithms through structured state space duality,'' ICML, 2024. arXiv:2405.21060.
+\bibitem{mamba3} A.~Lahoti, K.~Y. Li, B.~Chen, C.~Wang, A.~Bick, J.~Z. Kolter, T.~Dao, A.~Gu, ``Mamba-3: Improved sequence modeling using state space principles,'' 2025.
+\bibitem{mingru} L.~Feng, F.~Tung, M.~O. Ahmed, Y.~Bengio, H.~Hajimirsadeghi, ``Were RNNs all we needed?,'' arXiv:2410.01201, 2024.
+\bibitem{voorhoeve1976} M.~Voorhoeve, ``On the oscillation of exponential polynomials,'' Math.\ Z., vol.~151, no.~3, pp.~277--294, 1976.
+\bibitem{voorhoeve1979} M.~Voorhoeve, ``A generalization of Descartes' rule,'' J.\ London Math.\ Soc.\ (2), vol.~20, no.~3, pp.~446--456, 1979.
+\bibitem{ehrlich1967} L.~W.~Ehrlich, ``A modified Newton method for polynomials,'' Comm.\ ACM, vol.~10, no.~2, pp.~107--108, 1967.
+\bibitem{aberth1973} O.~Aberth, ``Iteration methods for finding all zeros of a polynomial simultaneously,'' Math.\ Comp., vol.~27, no.~122, pp.~339--344, 1973.
+\bibitem{boyd2014} J.~P.~Boyd, \emph{Solving Transcendental Equations: The Chebyshev Polynomial Proxy and Other Numerical Rootfinders}. Philadelphia: SIAM, 2014.
+\bibitem{binirobol2014} D.~A.~Bini, L.~Robol, ``Solving secular and polynomial equations: A multiprecision algorithm,'' J.\ Comput.\ Appl.\ Math., vol.~272, pp.~276--292, 2014.
+\end{thebibliography}
+}
+
+\end{document}
